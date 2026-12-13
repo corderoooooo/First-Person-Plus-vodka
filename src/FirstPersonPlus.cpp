@@ -208,14 +208,29 @@ static void DumpFrame(const float* f, const char* why) {
 }
 
 // Bodycam-style motion on the game's frame (visual only; the game's aim is unchanged)
+static float g_lastPitch = 0, g_lastYaw = 0, g_lastRoll = 0;     // last offsets (radians)
+
+static void Rotate(float* f, float pitch, float yaw, float roll) {
+    V3 R{f[0], f[1], f[2]}, F{f[4], f[5], f[6]}, U{f[8], f[9], f[10]};
+    F = rot(F, R, pitch); U = rot(U, R, pitch);
+    F = rot(F, U, yaw);   R = rot(R, U, yaw);
+    R = rot(R, F, roll);  U = rot(U, F, roll);
+    F = norm(F); R = norm(cross(F, U)); U = norm(cross(R, F));
+    f[0] = R.x; f[1] = R.y; f[2] = R.z; f[4] = F.x; f[5] = F.y; f[6] = F.z; f[8] = U.x; f[9] = U.y; f[10] = U.z;
+}
+
 static void ApplyMotion(float* f, float dt) {
-    V3 R{f[0], f[1], f[2]}, F{f[4], f[5], f[6]}, U{f[8], f[9], f[10]}, P{f[12], f[13], f[14]};
+    V3 F{f[4], f[5], f[6]}, P{f[12], f[13], f[14]};
     static bool have = false; static V3 lastP, lastF; static float t = 0, phase = 0, speedS = 0, vzS = 0, airT = 0, aimB = 0;
     static float lagYaw = 0, lagPitch = 0;                // visual lag when turning (degrees)
     static Spring kPitch, kRoll, kYaw;
     t += dt;
     if (!have || len(P - lastP) > 3.f) { have = true; lastP = P; lastF = F; lagYaw = lagPitch = 0; kPitch = kRoll = kYaw = Spring(); return; }
-    V3 vel = (P - lastP) * (1.f / dt);
+    static V3 velS{0, 0, 0};
+    V3 velRaw = (P - lastP) * (1.f / dt);
+    if (len(velRaw) > 40.f) velRaw = velS;                       // spike (repeated / skipped frame): ignore
+    velS = velS + (velRaw - velS) * (1.f - expf(-14.f * dt));
+    V3 vel = velS;
     // this frame's turn (degrees/s) from the forward vector
     float yawNow = atan2f(-F.x, F.y), yawPrev = atan2f(-lastF.x, lastF.y);
     float dYaw = yawNow - yawPrev; while (dYaw > PI) dYaw -= 2 * PI; while (dYaw < -PI) dYaw += 2 * PI;
@@ -296,12 +311,8 @@ static void ApplyMotion(float* f, float dt) {
     oP = approach(oP, pitch, 9.f, dt); oY = approach(oY, yaw, 9.f, dt); oR = approach(oR, roll, 9.f, dt);
     pitch = oP; yaw = oY; roll = oR;
 
-    // rotations about the camera's own axes: pitch (right), yaw (up), roll (forward)
-    F = rot(F, R, pitch); U = rot(U, R, pitch);
-    F = rot(F, U, yaw);   R = rot(R, U, yaw);
-    R = rot(R, F, roll);  U = rot(U, F, roll);
-    F = norm(F); R = norm(cross(F, U)); U = norm(cross(R, F));
-    f[0] = R.x; f[1] = R.y; f[2] = R.z; f[4] = F.x; f[5] = F.y; f[6] = F.z; f[8] = U.x; f[9] = U.y; f[10] = U.z;
+    g_lastPitch = pitch; g_lastYaw = yaw; g_lastRoll = roll;
+    Rotate(f, pitch, yaw, roll);
 }
 
 
@@ -360,8 +371,16 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
 
     static LARGE_INTEGER fq, last; LARGE_INTEGER now; QueryPerformanceCounter(&now);
     if (!fq.QuadPart) { QueryPerformanceFrequency(&fq); last = now; }
-    float dt = (float)((now.QuadPart - last.QuadPart) / (double)fq.QuadPart); last = now;
-    if (dt <= 0.f || dt > 0.1f) dt = 1.f / 60.f;
+    float rawDt = (float)((now.QuadPart - last.QuadPart) / (double)fq.QuadPart);
+    // A frame handed over again almost at once (same game frame, or a frame-generation pass): reuse the last
+    // offsets instead of stepping the motion with a tiny dt, which made the speed estimate jump.
+    bool repeat = rawDt < 0.003f;
+    if (!repeat) last = now;
+    // Smoothed frame time: an uneven frame rate no longer makes the motion speed up and slow down.
+    static float dtS = 1.f / 30.f;
+    float dt = clampf(rawDt, 1.f / 240.f, 0.1f);
+    if (!repeat) dtS = dtS + (dt - dtS) * 0.2f;
+    dt = dtS;
 
     int n = g_fpFrames.fetch_add(1);
     if (n == 0 || n == 120 || n == 600) DumpFrame(frame, "first person");
@@ -378,7 +397,7 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
         g_layout.store(layout);
         Log(layout ? "camera matrix recognised: motion enabled" : "camera matrix NOT recognised: FOV only (see the frame dump)");
     }
-    if (layout == 1 && LayoutOk(frame)) ApplyMotion(frame, dt);
+    if (layout == 1 && LayoutOk(frame)) { if (repeat) Rotate(frame, g_lastPitch, g_lastYaw, g_lastRoll); else ApplyMotion(frame, dt); }
 }
 
 // ---------------------------------------------------------------- hook installation
