@@ -4,7 +4,6 @@ Improves **VODKA's first person** (F7) through **ViceHook** (Xbox Series 1.0.2.1
 
 - **Fixed FOV** (120° by default): no zoom when aiming.
 - **Bodycam-style motion**: step sway, turn inertia with tilt, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming.
-- **Lens vignette** around the edges.
 
 It does not use a script camera: it edits the game's own camera frame at the same point VODKA uses for its first-person FOV, chaining in front of VODKA's hook. That means no added latency, the weapon wheel keeps working and the game's aim is unchanged (the motion is visual only).
 
@@ -19,7 +18,6 @@ It does not use a script camera: it edits the game's own camera frame at the sam
 2. Copy into VODKA's `mods` folder (next to `ViceHook.dll`):
    - `FirstPersonPlus.asi`
    - `FirstPersonPlus.ini`
-   - the `FirstPersonPlus` folder (with `vignette.png`)
 3. Start the game and turn on VODKA's first person with **F7**.
 
 **J** turns the mod on and off. Do not reload ViceHook plugins while the game is running: this mod patches live game code. Close and reopen the game to apply changes.
@@ -33,7 +31,6 @@ It does not use a script camera: it edits the game's own camera frame at the sam
 | `shake` | Hand shake |
 | `lag` | Inertia and tilt when turning |
 | `recoil` | Recoil when shooting |
-| `vignette` | Vignette strength (0 to 1) |
 
 Multipliers go from 0 (off) to 2 (double).
 

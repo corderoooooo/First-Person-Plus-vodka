@@ -5,7 +5,6 @@
 // frame (no script camera):
 //   - fixed first-person FOV (no zoom when aiming)
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
-// It also draws a lens vignette around the edges.
 //
 // Offsets and checks come from VODKA 0.7.0, apps/larp/src/first_person_fov.rs (GPL-3.0-or-later).
 //
@@ -28,8 +27,6 @@ typedef void (*fn_nativePush64)(uint64_t);
 typedef uint64_t* (*fn_nativeCall)();
 typedef void (*fn_logLine)(const char*);
 typedef void (*fn_showNotification)(const char*);
-typedef int  (*fn_createTexture)(const char*);
-typedef void (*fn_drawImage)(int, float, float, float, float, float);
 typedef uintptr_t (*fn_getGameBase)();
 
 static fn_scriptRegister   pScriptRegister;
@@ -40,8 +37,6 @@ static fn_nativePush64     pNativePush64;
 static fn_nativeCall       pNativeCall;
 static fn_logLine          pLogLine;
 static fn_showNotification pShowNotification;
-static fn_createTexture    pCreateTexture;
-static fn_drawImage        pDrawImage;
 static fn_getGameBase      pGetGameBase;
 
 static HMODULE g_self;
@@ -81,8 +76,6 @@ const uint64_t IS_PLAYER_FREE_AIMING  = 0xB41E31626C906982;
 const uint64_t IS_AIM_CAM_ACTIVE      = 0x46F61F889670BA90;
 const uint64_t IS_PED_IN_ANY_VEHICLE  = 0xE2DA35F466854298;
 const uint64_t IS_PED_RAGDOLL         = 0xA7E3A4AAB81B1688;
-const uint64_t IS_SCREEN_FADED_OUT    = 0x20D007B80AB8D37F;
-const uint64_t GET_IS_LOADING_SCREEN_ACTIVE = 0x6F9A64F38E2B40A7;
 }
 
 // ---------------------------------------------------------------- settings
@@ -90,11 +83,10 @@ struct Settings {
     int   toggleKey = 'J';
     float fov = 120.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
-    float vignette = 1.f;
 } S;
 
 static const char* kDefaultIni =
-"; FirstPersonPlus - VODKA first person (F7) with fixed FOV, bodycam-style motion and vignette\r\n"
+"; FirstPersonPlus - VODKA first person (F7) with fixed FOV and bodycam-style motion\r\n"
 "[General]\r\n"
 "; Key to turn the mod on/off\r\n"
 "toggle_key=J\r\n"
@@ -107,10 +99,7 @@ static const char* kDefaultIni =
 "sway=1.0\r\n"
 "shake=1.0\r\n"
 "lag=1.0\r\n"
-"recoil=1.0\r\n"
-"\r\n[Effects]\r\n"
-"; Edge vignette (0 = none, 1 = full)\r\n"
-"vignette=1.0\r\n";
+"recoil=1.0\r\n";
 
 static int ParseKey(const char* k) {
     if (!*k) return 0;
@@ -132,7 +121,6 @@ static void LoadSettings() {
     if (S.fov != 0.f) { if (S.fov < 60.f) S.fov = 60.f; if (S.fov > 130.f) S.fov = 130.f; }
     S.sway = flt("Motion", "sway", 1.f);  S.shake = flt("Motion", "shake", 1.f);
     S.lag = flt("Motion", "lag", 1.f);    S.recoil = flt("Motion", "recoil", 1.f);
-    S.vignette = flt("Effects", "vignette", 1.f);
 }
 
 // ---------------------------------------------------------------- shared state (script <-> camera)
@@ -391,7 +379,7 @@ static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w
 
 static void ScriptMain() {
     LoadSettings();
-    Log("loaded. FOV %g, sway %g shake %g lag %g recoil %g, vignette %g", S.fov, S.sway, S.shake, S.lag, S.recoil, S.vignette);
+    Log("loaded. FOV %g, sway %g shake %g lag %g recoil %g", S.fov, S.sway, S.shake, S.lag, S.recoil);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
@@ -399,13 +387,7 @@ static void ScriptMain() {
         else hooked = InstallHook();
         if (!hooked) Notify("FirstPersonPlus: could not hook the camera (see FirstPersonPlus.log)");
     }
-    int tex = -1;
-    if (pCreateTexture) {
-        char tp[MAX_PATH]; snprintf(tp, sizeof tp, "%sFirstPersonPlus\\vignette.png", g_dir);
-        tex = pCreateTexture(tp);
-        Log("vignette: texture %d", tex);
-    }
-    bool wasDown = false; int tick = 0; int lastFp = 0; bool fpWarned = false; DWORD lastCheck = GetTickCount();
+    bool wasDown = false; int tick = 0; bool fpWarned = false; DWORD lastCheck = GetTickCount();
     for (;;) {
         bool down = S.toggleKey && GameFocused() && (GetAsyncKeyState(S.toggleKey) & 0x8000);
         if (down && !wasDown) { bool on = !g_on.load(); g_on.store(on); Notify(on ? "FirstPersonPlus ON" : "FirstPersonPlus OFF"); }
@@ -420,13 +402,6 @@ static void ScriptMain() {
                 g_ragdoll.store(callB(N::IS_PED_RAGDOLL, ped));
             }
         }
-        // vignette only in first person
-        int fp = g_fpFrames.load();
-        bool fpNow = fp != lastFp; if (tick % 10 == 0) lastFp = fp;
-        static int fpRecent = 0; fpRecent = fpNow ? 10 : (fpRecent > 0 ? fpRecent - 1 : 0);
-        if (g_on.load() && fpRecent > 0 && tex >= 0 && S.vignette > 0.f && pDrawImage &&
-            !callB(N::IS_SCREEN_FADED_OUT) && !callB(N::GET_IS_LOADING_SCREEN_ACTIVE))
-            pDrawImage(tex, 0.f, 0.f, 1.f, 1.f, clampf(S.vignette, 0.f, 1.f));
         if (!fpWarned && hooked && GetTickCount() - lastCheck > 20000) {
             lastCheck = GetTickCount();
             if (g_fpFrames.load() == 0) { Log("no first-person frame yet (is VODKA's F7 on?)"); }
@@ -452,7 +427,6 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
                   Get(vh, "scriptWait", pScriptWait) & Get(vh, "nativeInit", pNativeInit) &
                   Get(vh, "nativePush64", pNativePush64) & Get(vh, "nativeCall", pNativeCall) & Get(vh, "getGameBase", pGetGameBase);
         Get(vh, "logLine", pLogLine); Get(vh, "showNotification", pShowNotification);
-        Get(vh, "createTexture", pCreateTexture); Get(vh, "drawImage", pDrawImage);
         if (!ok) { Log("ViceHook is missing functions"); return TRUE; }
         pScriptRegister(mod, ScriptMain);
     } else if (reason == DLL_PROCESS_DETACH) {
