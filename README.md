@@ -3,7 +3,7 @@
 Improves **VODKA's first person** (F7) through **ViceHook** (Xbox Series 1.0.2.1 build):
 
 - **Fixed FOV** (120° by default): no zoom when aiming.
-- **Bodycam-style motion**: step sway, turn inertia with tilt, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming.
+- **Bodycam-style motion**: step sway, a camera with weight that trails and slightly overshoots your turns, leaning into sideways movement, dipping when you brake or accelerate, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming.
 - **Lens vignette in first person**: the game's own dark aiming vignette, kept on while you are in first person. The game draws it itself, so it costs nothing and does not cause stutter.
 
 It does not use a script camera: it edits the game's own camera frame at the same point VODKA uses for its first-person FOV, chaining in front of VODKA's hook. That means no added latency, the weapon wheel keeps working and the game's aim is unchanged (the motion is visual only).

@@ -255,8 +255,16 @@ static void ApplyMotion(float* f, float dt) {
     static float rateYawS = 0, ratePitchS = 0;
     float rateYaw = clampf(dYaw / dt / D2R, -720.f, 720.f), ratePitch = clampf(dPitch / dt / D2R, -720.f, 720.f);   // degrees/s
     rateYawS = approach(rateYawS, rateYaw, 7.f, dt); ratePitchS = approach(ratePitchS, ratePitch, 7.f, dt);
-    lagYaw = approach(lagYaw, clampf(-rateYawS * 0.04f, -8.f, 8.f) * S.lag * aimDamp, 5.f, dt);
-    lagPitch = approach(lagPitch, clampf(-ratePitchS * 0.03f, -5.f, 5.f) * S.lag * aimDamp, 5.f, dt);
+    // the camera has mass: it trails the mouse, then catches up with a small overshoot (Bodycam-style weight)
+    static Spring sLagY, sLagP;
+    {
+        float tY = clampf(-rateYawS * 0.04f, -8.f, 8.f) * S.lag * aimDamp;
+        float tP = clampf(-ratePitchS * 0.03f, -5.f, 5.f) * S.lag * aimDamp;
+        sLagY.x -= tY; sLagP.x -= tP;                       // spring toward the target offset
+        sLagY.step(38.f, 8.6f, dt); sLagP.step(38.f, 8.6f, dt);   // damping ratio ~0.7: one soft overshoot
+        sLagY.x += tY; sLagP.x += tP;
+        lagYaw = clampf(sLagY.x, -10.f, 10.f); lagPitch = clampf(sLagP.x, -7.f, 7.f);
+    }
     float turnRoll = clampf(rateYawS * 0.011f, -6.f, 6.f) * S.lag * aimDamp;
     // recoil
     int shots = g_shots.exchange(0);
@@ -266,10 +274,22 @@ static void ApplyMotion(float* f, float dt) {
     kPitch.step(60.f, 15.5f, dt); kRoll.step(45.f, 13.4f, dt); kYaw.step(60.f, 15.5f, dt);
     kPitch.x = clampf(kPitch.x, -15, 15); kRoll.x = clampf(kRoll.x, -15, 15); kYaw.x = clampf(kYaw.x, -10, 10);
     float bodyPitch = clampf(-vzS * 0.8f, -4.5f, 4.5f) * S.sway * aimDamp * (inVeh ? 0.f : 1.f);
+    // weight shift: lean into sideways movement, dip forward when braking / back when accelerating
+    static float vSideS = 0, vFwdS = 0, aFwdS = 0;
+    {
+        V3 fh = norm(V3{F.x, F.y, 0.f}); V3 rh{fh.y, -fh.x, 0.f};
+        float vSide = inVeh ? 0.f : dot(vel, rh), vFwd = inVeh ? 0.f : dot(vel, fh);
+        float prevFwd = vFwdS;
+        vSideS = approach(vSideS, clampf(vSide, -8.f, 8.f), 4.f, dt);
+        vFwdS  = approach(vFwdS,  clampf(vFwd, -10.f, 10.f), 4.f, dt);
+        aFwdS  = approach(aFwdS, clampf((vFwdS - prevFwd) / dt, -20.f, 20.f), 3.f, dt);
+    }
+    float strafeRoll = clampf(vSideS * 0.7f, -4.5f, 4.5f) * S.sway * aimDamp;
+    float accelPitch = clampf(-aFwdS * 0.25f, -3.f, 3.f) * S.sway * aimDamp;
 
-    float pitch = (stepPitch + brP + shP + lagPitch + bodyPitch + kPitch.x) * D2R;
+    float pitch = (stepPitch + brP + shP + lagPitch + bodyPitch + accelPitch + kPitch.x) * D2R;
     float yaw   = (stepYaw + shY + lagYaw + kYaw.x) * D2R;
-    float roll  = (stepRoll + brR + shR + turnRoll + kRoll.x) * D2R;
+    float roll  = (stepRoll + brR + shR + turnRoll + strafeRoll + kRoll.x) * D2R;
     if (inVeh) { pitch *= 0.4f; yaw *= 0.4f; roll *= 0.4f; }
     // final filter: removes frame-to-frame jumps without slowing the motion
     static float oP = 0, oY = 0, oR = 0;
