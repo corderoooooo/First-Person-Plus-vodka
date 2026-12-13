@@ -4,6 +4,7 @@ Improves **VODKA's first person** (F7) through **ViceHook** (Xbox Series 1.0.2.1
 
 - **Fixed FOV** (120° by default): no zoom when aiming.
 - **Bodycam-style motion**: step sway, turn inertia with tilt, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming.
+- **Lens vignette in first person**: the game's own dark aiming vignette, kept on while you are in first person. The game draws it itself, so it costs nothing and does not cause stutter.
 
 It does not use a script camera: it edits the game's own camera frame at the same point VODKA uses for its first-person FOV, chaining in front of VODKA's hook. That means no added latency, the weapon wheel keeps working and the game's aim is unchanged (the motion is visual only).
 
@@ -31,6 +32,7 @@ It does not use a script camera: it edits the game's own camera frame at the sam
 | `shake` | Hand shake |
 | `lag` | Inertia and tilt when turning |
 | `recoil` | Recoil when shooting |
+| `vignette` | First-person lens vignette (`1` on, `0` off). Needs VODKA's **Aim & Speed Vignette** option on (F10 → Picture) |
 
 Multipliers go from 0 (off) to 2 (double).
 
@@ -47,6 +49,7 @@ Or run `build.sh` / `build.bat`.
 ## Credits
 
 - Camera offsets and checks: VODKA 0.7.0, `apps/larp/src/first_person_fov.rs` (skuza and contributors, GPL-3.0-or-later).
+- Aiming vignette location: VODKA's `AimVignette` hook, from Darner (TrustNo1) and ZiZc3's VI-Patch (GPL-3.0).
 - ViceHook for its plugin API and native database.
 
 ## License

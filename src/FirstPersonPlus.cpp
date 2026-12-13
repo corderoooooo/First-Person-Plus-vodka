@@ -83,6 +83,7 @@ struct Settings {
     int   toggleKey = 'J';
     float fov = 120.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
+    bool  vignette = true;
 } S;
 
 static const char* kDefaultIni =
@@ -99,7 +100,11 @@ static const char* kDefaultIni =
 "sway=1.0\r\n"
 "shake=1.0\r\n"
 "lag=1.0\r\n"
-"recoil=1.0\r\n";
+"recoil=1.0\r\n"
+"\r\n[Effects]\r\n"
+"; Lens vignette in first person: the game's own dark aiming vignette, kept on in first person (1 = on, 0 = off).\r\n"
+"; Needs VODKA's \"Aim & Speed Vignette\" option on.\r\n"
+"vignette=1\r\n";
 
 static int ParseKey(const char* k) {
     if (!*k) return 0;
@@ -121,6 +126,7 @@ static void LoadSettings() {
     if (S.fov != 0.f) { if (S.fov < 60.f) S.fov = 60.f; if (S.fov > 130.f) S.fov = 130.f; }
     S.sway = flt("Motion", "sway", 1.f);  S.shake = flt("Motion", "shake", 1.f);
     S.lag = flt("Motion", "lag", 1.f);    S.recoil = flt("Motion", "recoil", 1.f);
+    S.vignette = flt("Effects", "vignette", 1.f) != 0.f;
 }
 
 // ---------------------------------------------------------------- shared state (script <-> camera)
@@ -277,13 +283,57 @@ static void ApplyMotion(float* f, float dt) {
     f[0] = R.x; f[1] = R.y; f[2] = R.z; f[4] = F.x; f[5] = F.y; f[6] = F.z; f[8] = U.x; f[9] = U.y; f[10] = U.z;
 }
 
+
+// ---------------------------------------------------------------- vignette (the game's own aiming vignette)
+// title+0x496970 applies the exposure spot meter's SPOTMETER_aiming modifier (a dark vignette) when
+// `cmp byte [rip+X], 1` at title+0x496aaf says the camera is aiming (see VODKA's AimVignette hook,
+// from Darner / ZiZc3's VI-Patch). We point that cmp at a byte of ours, which mirrors the game's byte
+// and is forced to 1 in first person. Only the cmp's 32-bit displacement changes (one atomic 8-byte
+// write), so the instruction is valid at every moment.
+namespace V {
+const uintptr_t GUARD = 0x00496aaf;          // 80 3D <disp32> 01 | 75 27
+const uint8_t   BYTES[] = {0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27};
+}
+static volatile uint8_t* g_vigOurs = nullptr;    // the byte the game now checks
+static volatile uint8_t* g_vigGame = nullptr;    // the game's own aiming byte
+
+static bool InstallVignette() {
+    uintptr_t b = g_base;
+    uint8_t* g = (uint8_t*)(b + V::GUARD);
+    if (memcmp(g, V::BYTES, 7) != 0) { Log("vignette: unexpected code at title+%llx", (unsigned long long)V::GUARD); return false; }
+    if (g[7] != 0x75) { Log("vignette: VODKA's \"Aim & Speed Vignette\" option is off, so the game skips it; turn it on in F10"); return false; }
+    int32_t disp; memcpy(&disp, g + 2, 4);
+    uintptr_t next = (uintptr_t)(g + 7);
+    g_vigGame = (volatile uint8_t*)(next + disp);
+    extern void* AllocNear(uintptr_t);
+    uint8_t* page = (uint8_t*)AllocNear(next);
+    if (!page) { Log("vignette: no memory near the game"); return false; }
+    g_vigOurs = page;
+    *g_vigOurs = *g_vigGame;
+    intptr_t nd = (intptr_t)page - (intptr_t)next;
+    if (nd < INT32_MIN || nd > INT32_MAX) { Log("vignette: our byte is too far away"); return false; }
+    uintptr_t q = (uintptr_t)(g + 1);                     // title+0x496ab0: 8-byte aligned, holds 3D disp32 01 75 27
+    if (q & 7) { Log("vignette: unaligned guard"); return false; }
+    DWORD old;
+    if (!VirtualProtect((void*)q, 8, PAGE_EXECUTE_READWRITE, &old)) { Log("vignette: VirtualProtect failed"); return false; }
+    LONG64 cur = *(volatile LONG64*)q, want; uint8_t bytes[8]; memcpy(bytes, &cur, 8);
+    int32_t d32 = (int32_t)nd; memcpy(bytes + 1, &d32, 4); memcpy(&want, bytes, 8);
+    InterlockedCompareExchange64((volatile LONG64*)q, want, cur);
+    VirtualProtect((void*)q, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void*)q, 8);
+    Log("vignette: the aiming vignette check now reads our byte (%p, game's %p)", (void*)page, (void*)g_vigGame);
+    return true;
+}
+
 // Called on the camera thread, just before the frame is handed to the renderer (and before VODKA's hook)
 extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al entrar*/) {
-    if (!g_on.load(std::memory_order_relaxed)) return;
     uintptr_t b = g_base;
     if (!b || entrySp[0] != b + T::PUBLISH_CALL + 5 || (uintptr_t)frameLens != (uintptr_t)(entrySp + 1) + T::STACK_FRAME) return;
     float native;
-    if (!GameplayFirstPersonLens(native)) return;
+    bool fp = GameplayFirstPersonLens(native);
+    bool on = g_on.load(std::memory_order_relaxed);
+    if (g_vigOurs) *g_vigOurs = (fp && on && S.vignette) ? 1 : *g_vigGame;   // first person: the game's vignette stays on
+    if (!on || !fp) return;
     float* frame = frameLens;                                   // RCX points at the frame; the FOV is at +0x50
     float* lens = (float*)((uintptr_t)frame + T::FOV);
 
@@ -311,7 +361,7 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
 }
 
 // ---------------------------------------------------------------- hook installation
-static void* AllocNear(uintptr_t addr) {
+void* AllocNear(uintptr_t addr) {
     SYSTEM_INFO si; GetSystemInfo(&si);
     uintptr_t gran = si.dwAllocationGranularity;
     for (uintptr_t d = gran; d < 0x70000000; d += gran) {
@@ -379,12 +429,12 @@ static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w
 
 static void ScriptMain() {
     LoadSettings();
-    Log("loaded. FOV %g, sway %g shake %g lag %g recoil %g", S.fov, S.sway, S.shake, S.lag, S.recoil);
+    Log("loaded. FOV %g, sway %g shake %g lag %g recoil %g, vignette %d", S.fov, S.sway, S.shake, S.lag, S.recoil, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
         if (!g_base) Log("ViceHook did not return the game base");
-        else hooked = InstallHook();
+        else { hooked = InstallHook(); if (hooked && S.vignette) InstallVignette(); }
         if (!hooked) Notify("FirstPersonPlus: could not hook the camera (see FirstPersonPlus.log)");
     }
     bool wasDown = false; int tick = 0; bool fpWarned = false; DWORD lastCheck = GetTickCount();
