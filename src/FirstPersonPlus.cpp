@@ -1,4 +1,4 @@
-// FirstPersonPlus.asi - for VODKA + ViceHook (Xbox Series 1.0.2.1)
+// FirstPersonPlus.asi 2.0 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
 //
 // Hooks the same point VODKA uses for its first-person FOV (the hand-off of the final camera frame to the
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
@@ -450,7 +450,7 @@ static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w
 
 static void ScriptMain() {
     LoadSettings();
-    Log("loaded. FOV %g, sway %g shake %g lag %g recoil %g, vignette %d", S.fov, S.sway, S.shake, S.lag, S.recoil, (int)S.vignette);
+    Log("FirstPersonPlus 2.0 loaded. FOV %g, sway %g shake %g lag %g recoil %g, vignette %d", S.fov, S.sway, S.shake, S.lag, S.recoil, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;

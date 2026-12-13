@@ -36,6 +36,18 @@ It does not use a script camera: it edits the game's own camera frame at the sam
 
 Multipliers go from 0 (off) to 2 (double).
 
+## Changelog
+
+### 2.0
+- Bodycam-style camera weight: the view trails your turns and catches up with a slight overshoot.
+- Leans into sideways movement and dips when you brake or accelerate.
+- Stronger, smoother motion (no more wobble or jerky shakes).
+- First-person lens vignette drawn by the game itself (no overlay, no stutter).
+- Removed the old overlay vignette.
+
+### 1.0
+- Fixed first-person FOV (no zoom when aiming) and bodycam-style motion on VODKA's first person.
+
 ## Building
 
 With MinGW-w64:
