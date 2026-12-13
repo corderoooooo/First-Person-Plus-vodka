@@ -232,7 +232,7 @@ static void ApplyMotion(float* f, float dt) {
     float vz = clampf(vel.z, -30.f, 30.f);
     bool inAir = vz < -4.0f;
     if (inAir) airT += dt;
-    if (!inAir && airT > 0.35f && !inVeh) { float j = clampf(airT, 0.35f, 1.5f); kPitch.v += -32.f * j * S.sway; kRoll.v += frand() * 12.f * j * S.sway; }
+    if (!inAir && airT > 0.35f && !inVeh) { float j = clampf(airT, 0.35f, 1.5f); kPitch.v += -48.f * j * S.sway; kRoll.v += frand() * 20.f * j * S.sway; }
     if (!inAir) airT = 0;
     vzS = approach(vzS, vz, 4.f, dt);
 
@@ -241,31 +241,31 @@ static void ApplyMotion(float* f, float dt) {
     phase += dt * stepFreq * PI;
     float amt = clampf(speedS / 6.f, 0.f, 1.3f) * (inAir ? 0.2f : 1.f);
     float sw = S.sway * aimDamp;
-    float stepRoll = sinf(phase) * 1.3f * amt * sw;
-    float stepPitch = (0.5f - 0.5f * cosf(2.f * phase) - 0.5f) * 1.8f * amt * sw;   // smooth bob (no sharp |sin| corner)
-    float stepYaw = sinf(phase + 0.7f) * 0.45f * amt * sw;
+    float stepRoll = sinf(phase) * 2.3f * amt * sw;
+    float stepPitch = (0.5f - 0.5f * cosf(2.f * phase) - 0.5f) * 3.2f * amt * sw;   // smooth bob (no sharp |sin| corner)
+    float stepYaw = sinf(phase + 0.7f) * 0.8f * amt * sw;
     // breathing
     float idle = 1.f - clampf(speedS / 1.5f, 0.f, 1.f);
-    float brP = sinf(t * 1.6f) * 0.6f * idle * S.sway * aimDamp, brR = sinf(t * 0.8f + 1.f) * 0.35f * idle * S.sway * aimDamp;
+    float brP = sinf(t * 1.6f) * 1.0f * idle * S.sway * aimDamp, brR = sinf(t * 0.8f + 1.f) * 0.6f * idle * S.sway * aimDamp;
     // hand shake
-    float shA = (0.22f + 0.45f * clampf(speedS / 6.f, 0.f, 1.f)) * S.shake * aimDamp;
+    float shA = (0.4f + 0.8f * clampf(speedS / 6.f, 0.f, 1.f)) * S.shake * aimDamp;
     float shP = noise1(t * 1.3f, 1.3f) * shA, shY = noise1(t * 1.1f, 4.7f) * shA * 0.8f, shR = noise1(t * 0.9f, 9.1f) * shA;
     // turn inertia: the view lags a little behind and tilts
     // mouse turn rate arrives in steps (one value per real frame): smooth it before use
     static float rateYawS = 0, ratePitchS = 0;
     float rateYaw = clampf(dYaw / dt / D2R, -720.f, 720.f), ratePitch = clampf(dPitch / dt / D2R, -720.f, 720.f);   // degrees/s
     rateYawS = approach(rateYawS, rateYaw, 7.f, dt); ratePitchS = approach(ratePitchS, ratePitch, 7.f, dt);
-    lagYaw = approach(lagYaw, clampf(-rateYawS * 0.025f, -5.f, 5.f) * S.lag * aimDamp, 5.f, dt);
-    lagPitch = approach(lagPitch, clampf(-ratePitchS * 0.02f, -3.5f, 3.5f) * S.lag * aimDamp, 5.f, dt);
-    float turnRoll = clampf(rateYawS * 0.006f, -3.f, 3.f) * S.lag * aimDamp;
+    lagYaw = approach(lagYaw, clampf(-rateYawS * 0.04f, -8.f, 8.f) * S.lag * aimDamp, 5.f, dt);
+    lagPitch = approach(lagPitch, clampf(-ratePitchS * 0.03f, -5.f, 5.f) * S.lag * aimDamp, 5.f, dt);
+    float turnRoll = clampf(rateYawS * 0.011f, -6.f, 6.f) * S.lag * aimDamp;
     // recoil
     int shots = g_shots.exchange(0);
-    for (int i = 0; i < shots && i < 3; ++i) { kPitch.v += 18.f * S.recoil; kYaw.v += frand() * 6.f * S.recoil; kRoll.v += frand() * 8.f * S.recoil; }
+    for (int i = 0; i < shots && i < 3; ++i) { kPitch.v += 28.f * S.recoil; kYaw.v += frand() * 10.f * S.recoil; kRoll.v += frand() * 13.f * S.recoil; }
     if (g_ragdoll.load(std::memory_order_relaxed)) { kRoll.v += frand() * 60.f * dt; kPitch.v += frand() * 60.f * dt; }
     // critically damped springs: kicks settle smoothly without bouncing back and forth
     kPitch.step(60.f, 15.5f, dt); kRoll.step(45.f, 13.4f, dt); kYaw.step(60.f, 15.5f, dt);
     kPitch.x = clampf(kPitch.x, -15, 15); kRoll.x = clampf(kRoll.x, -15, 15); kYaw.x = clampf(kYaw.x, -10, 10);
-    float bodyPitch = clampf(-vzS * 0.5f, -3.f, 3.f) * S.sway * aimDamp * (inVeh ? 0.f : 1.f);
+    float bodyPitch = clampf(-vzS * 0.8f, -4.5f, 4.5f) * S.sway * aimDamp * (inVeh ? 0.f : 1.f);
 
     float pitch = (stepPitch + brP + shP + lagPitch + bodyPitch + kPitch.x) * D2R;
     float yaw   = (stepYaw + shY + lagYaw + kYaw.x) * D2R;
