@@ -4,6 +4,8 @@
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
 // frame (no script camera):
 //   - fixed first-person FOV at all times: on foot, aiming and in vehicles
+//   - reflex / holo sight dot size while aiming: the game draws the dot in a pass of its own, and only
+//     that pass is drawn smaller, around the aim point (setting "sight_dot_size")
 //   - adjustable smoothing of the motion (setting "smoothing")
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
 //
@@ -86,6 +88,7 @@ struct Settings {
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
     float smoothing = 1.5f;      // 1 = as 2.0, higher = softer (filters slower, less jitter)
     bool  vehicleFov = true;     // the fixed FOV in vehicles too
+    float dotSize = 0.4f;        // reflex / holo sight dot while aiming: 1 = the game's size
     bool  vignette = true;
 } S;
 
@@ -100,6 +103,8 @@ static const char* kDefaultIni =
 "fov=120\r\n"
 "; The FOV stays the same at all times. Also in vehicles: 1 = yes, 0 = leave vehicles alone\r\n"
 "vehicle_fov=1\r\n"
+"; Size of the reflex / holo sight dot while aiming: 1 = the game's own size, 0.4 = 40% of it (0.1 to 1)\r\n"
+"sight_dot_size=0.4\r\n"
 
 "\r\n[Motion]\r\n"
 "; Multipliers: 0 = off, 1 = normal, 2 = double\r\n"
@@ -127,16 +132,28 @@ static void LoadSettings() {
     if (GetFileAttributesA(ini) == INVALID_FILE_ATTRIBUTES)
         if (FILE* f = fopen(ini, "wb")) { fputs(kDefaultIni, f); fclose(f); }
     char b[64];
-    auto flt = [&](const char* sec, const char* key, float def) {
-        char d[32]; snprintf(d, sizeof d, "%g", def); GetPrivateProfileStringA(sec, key, d, b, sizeof b, ini); return (float)atof(b); };
-    GetPrivateProfileStringA("General", "toggle_key", "J", b, sizeof b, ini); S.toggleKey = ParseKey(b);
-    S.fov = flt("Camera", "fov", 120.f);
-    if (S.fov != 0.f) { if (S.fov < 60.f) S.fov = 60.f; if (S.fov > 130.f) S.fov = 130.f; }
-    S.sway = flt("Motion", "sway", 1.f);  S.shake = flt("Motion", "shake", 1.f);
-    S.lag = flt("Motion", "lag", 1.f);    S.recoil = flt("Motion", "recoil", 1.f);
-    S.vignette = flt("Effects", "vignette", 1.f) != 0.f;
-    { float v = flt("Motion", "smoothing", 1.5f); S.smoothing = v < 0.5f ? 0.5f : (v > 4.f ? 4.f : v); }
-    S.vehicleFov = flt("Camera", "vehicle_fov", 1.f) != 0.f;
+    Settings n;                                   // filled apart, so the camera never sees a half-read setting
+    auto flt = [&](const char* sec, const char* key, float def, float lo, float hi) {
+        char d[32]; snprintf(d, sizeof d, "%g", def); GetPrivateProfileStringA(sec, key, d, b, sizeof b, ini);
+        float v = (float)atof(b); return v >= lo ? (v <= hi ? v : hi) : lo; };
+    GetPrivateProfileStringA("General", "toggle_key", "J", b, sizeof b, ini); n.toggleKey = ParseKey(b);
+    n.fov = flt("Camera", "fov", 120.f, 0.f, 130.f);
+    if (n.fov != 0.f && n.fov < 60.f) n.fov = 60.f;
+    n.vehicleFov = flt("Camera", "vehicle_fov", 1.f, 0.f, 1.f) != 0.f;
+    n.dotSize = flt("Camera", "sight_dot_size", 0.4f, 0.1f, 1.f);
+    n.sway = flt("Motion", "sway", 1.f, 0.f, 5.f);  n.shake = flt("Motion", "shake", 1.f, 0.f, 5.f);
+    n.lag = flt("Motion", "lag", 1.f, 0.f, 5.f);    n.recoil = flt("Motion", "recoil", 1.f, 0.f, 5.f);
+    n.smoothing = flt("Motion", "smoothing", 1.5f, 0.5f, 4.f);
+    n.vignette = flt("Effects", "vignette", 1.f, 0.f, 1.f) != 0.f;
+    S = n;
+}
+
+// Time the settings file was last saved (0 = not there): a change is read while the game runs
+static uint64_t SettingsTime() {
+    char ini[MAX_PATH]; snprintf(ini, sizeof ini, "%sFirstPersonPlus.ini", g_dir);
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(ini, GetFileExInfoStandard, &a)) return 0;
+    return ((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
 }
 
 // ---------------------------------------------------------------- shared state (script <-> camera)
@@ -342,6 +359,109 @@ static void ApplyMotion(float* f, float dt) {
 }
 
 
+// ---------------------------------------------------------------- sight dot size
+// The game draws the dot of reflex and holo sights in a pass of its own (title+0x32ba140, techniques
+// FPWeaponRedDot and FPWeaponRedDotMotionBlurMask, no depth or stencil test). It copies the current viewport,
+// binds the copy (call at title+0x32ba410 -> 0x5003f30), draws, and binds the original again. We take that one
+// call: after the game's bind (which also uploads the camera to the shaders) the copy is bound once more
+// without the upload and with a smaller rectangle, so only the dot shrinks. The rectangle shrinks around the
+// point the weapon aims at, which our camera motion moves off the centre of the picture.
+//[sight-core
+struct SightFrame { V3 aim, fwd; float scale; uint32_t ms; };       // aim: the game's forward, fwd: ours
+struct ViewRect { float x, y, w, h; };
+static const int SIGHT_RING = 16;
+static SightFrame g_sight[SIGHT_RING];
+static std::atomic<uint32_t> g_sightN{0};
+
+static void SightPush(V3 aim, V3 fwd, float scale, uint32_t ms) {
+    uint32_t n = g_sightN.load(std::memory_order_relaxed);
+    g_sight[n % SIGHT_RING] = {aim, fwd, scale, ms};
+    g_sightN.store(n + 1, std::memory_order_release);
+}
+
+// vp: the game's viewport. Projection at 0x80 (x scale 0x80, y scale 0x94, off-centre 0xa0/0xa4), camera axes
+// at 0xc0 (right), 0xd0 (up), 0xe0 (back), orthographic flag 0x6cc, rectangle at 0x718. False = leave it alone.
+static bool SightRect(const uint8_t* vp, uint32_t ms, ViewRect& out) {
+    auto f3 = [&](int o) { V3 v; memcpy(&v, vp + o, sizeof v); return v; };
+    auto f1 = [&](int o) { float v; memcpy(&v, vp + o, sizeof v); return v; };
+    if (vp[0x6cc] != 0) return false;
+    V3 right = f3(0xc0), up = f3(0xd0), back = f3(0xe0), fwd = back * -1.f;
+    // the published frame this picture was made from: the one whose forward is ours (the renderer runs behind)
+    uint32_t n = g_sightN.load(std::memory_order_acquire);
+    float best = 0.9994f; int at = -1;                                // within 2 degrees
+    for (uint32_t i = 1; i <= n && i <= (uint32_t)SIGHT_RING - 4; ++i) {
+        const SightFrame& c = g_sight[(n - i) % SIGHT_RING];
+        if ((int32_t)(ms - c.ms) > 300) break;                        // (may be a little newer than ms: fine)
+        float k = dot(c.fwd, fwd);
+        if (k > best) { best = k; at = (int)((n - i) % SIGHT_RING); }
+    }
+    if (at < 0) return false;                                         // not our first-person picture
+    SightFrame c = g_sight[at];
+    if (!(c.scale > 0.05f && c.scale < 0.999f)) return false;
+    float zf = dot(c.aim, fwd);
+    if (!(zf > 0.5f)) return false;
+    float nx = dot(c.aim, right) * f1(0x80) / zf - f1(0xa0), ny = dot(c.aim, up) * f1(0x94) / zf - f1(0xa4);
+    if (!(fabsf(nx) < 1.f && fabsf(ny) < 1.f)) return false;          // off the picture, or not a number
+    ViewRect r; memcpy(&r, vp + 0x718, sizeof r);
+    if (!(r.w >= 64.f && r.h >= 64.f && r.w <= 16384.f && r.h <= 16384.f)) return false;
+    float cx = r.x + (nx * 0.5f + 0.5f) * r.w, cy = r.y + (0.5f - ny * 0.5f) * r.h;
+    out.w = r.w * c.scale; out.h = r.h * c.scale;
+    out.x = cx - (cx - r.x) * c.scale; out.y = cy - (cy - r.y) * c.scale;
+    return true;
+}
+//sight-core]
+
+namespace D {
+const uintptr_t BIND_CALL = 0x032ba410, BIND = 0x05003f30;
+}
+typedef void* (*fn_bindViewport)(uint8_t* vp, bool upload);
+static fn_bindViewport g_bindNext = nullptr;
+static std::atomic<int> g_dotDrawn{0};
+
+extern "C" void* OnBindSightViewport(uint8_t* vp, bool upload) {
+    void* prev = g_bindNext(vp, upload);
+    ViewRect r, keep;
+    if (vp && SightRect(vp, GetTickCount(), r)) {
+        memcpy(&keep, vp + 0x718, sizeof keep);
+        memcpy(vp + 0x718, &r, sizeof r);
+        g_bindNext(vp, false);                    // the rectangle only
+        memcpy(vp + 0x718, &keep, sizeof keep);   // (the copy itself stays as the game made it)
+        if (g_dotDrawn.fetch_add(1, std::memory_order_relaxed) == 0)      // once, for the log
+            Log("sight dot: drawn at %.0f%% (%.0fx%.0f at %.1f,%.1f of %.0fx%.0f)", 100.f * r.w / keep.w, r.w, r.h, r.x, r.y, keep.w, keep.h);
+    }
+    return prev;
+}
+
+static bool InstallSightDot() {
+    extern void* AllocNear(uintptr_t);
+    uint8_t* site = (uint8_t*)(g_base + D::BIND_CALL);
+    static const uint8_t before[5] = {0x48, 0x89, 0xd9, 0xb2, 0x01}, after[5] = {0x48, 0x8d, 0x5c, 0x24, 0x50};
+    if (memcmp(site - 5, before, 5) != 0 || site[0] != 0xE8 || memcmp(site + 5, after, 5) != 0) { Log("sight dot: unexpected code at title+%llx, left alone", (unsigned long long)D::BIND_CALL); return false; }
+    int32_t rel; memcpy(&rel, site + 1, 4);
+    uintptr_t target = (uintptr_t)(site + 5) + rel;
+    if (target != g_base + D::BIND) { Log("sight dot: another mod already uses that call, left alone"); return false; }
+    uintptr_t q = (uintptr_t)site;                // 8-byte aligned: the call is changed in one write
+    if (q & 7) { Log("sight dot: the call is not aligned, left alone"); return false; }
+    uint8_t* stub = (uint8_t*)AllocNear(q);
+    if (!stub) { Log("sight dot: no memory near the game"); return false; }
+    uint64_t fn = (uint64_t)&OnBindSightViewport;
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};   // jmp [rip] -> OnBindSightViewport
+    memcpy(stub, jmp, 6); memcpy(stub + 6, &fn, 8);
+    FlushInstructionCache(GetCurrentProcess(), stub, 14);
+    intptr_t nrel = (intptr_t)stub - (intptr_t)(site + 5);
+    if (nrel < INT32_MIN || nrel > INT32_MAX) { Log("sight dot: hook ended up too far away"); return false; }
+    g_bindNext = (fn_bindViewport)target;
+    DWORD old;
+    if (!VirtualProtect((void*)q, 8, PAGE_EXECUTE_READWRITE, &old)) { Log("sight dot: VirtualProtect failed"); return false; }
+    LONG64 cur = *(volatile LONG64*)q, want; uint8_t bytes[8]; memcpy(bytes, &cur, 8);
+    int32_t r32 = (int32_t)nrel; memcpy(bytes + 1, &r32, 4); memcpy(&want, bytes, 8);
+    bool ok = InterlockedCompareExchange64((volatile LONG64*)q, want, cur) == cur;
+    VirtualProtect((void*)q, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void*)q, 8);
+    Log(ok ? "sight dot: hook installed (size %.2f)" : "sight dot: the call changed while hooking, left alone", S.dotSize);
+    return ok;
+}
+
 // ---------------------------------------------------------------- vignette (the game's own aiming vignette)
 // title+0x496970 applies the exposure spot meter's SPOTMETER_aiming modifier (a dark vignette) when
 // `cmp byte [rip+X], 1` at title+0x496aaf says the camera is aiming (see VODKA's AimVignette hook,
@@ -397,7 +517,9 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
     if (!fp && on && S.vehicleFov && g_inVeh.load(std::memory_order_relaxed)) {
         static DWORD lastLog = 0;
         uint32_t mode = ViewMode();
-        if (mode == 2) { veh = true; native = *lens; fp = true; }
+        uintptr_t gameplay = rd<uintptr_t>(b + T::GAMEPLAY);
+        bool ours = gameplay && rd<uintptr_t>(b + T::DIRECTOR) == gameplay;      // not a cutscene camera
+        if (mode == 2 && ours) { veh = true; native = *lens; fp = true; }
         if (GetTickCount() - lastLog > 15000) { lastLog = GetTickCount(); LogCameraSetup(veh ? "vehicle first person: fixed FOV on" : "in a vehicle, not first person"); }
     }
     if (g_vigOurs) *g_vigOurs = (fp && on && S.vignette) ? 1 : *g_vigGame;   // first person: the game's vignette stays on
@@ -444,7 +566,13 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
         g_layout.store(layout);
         Log(layout ? "camera matrix recognised: motion enabled" : "camera matrix NOT recognised: FOV only (see the frame dump)");
     }
-    if (layout == 1 && LayoutOk(frame)) { if (repeat) Rotate(frame, g_lastPitch, g_lastYaw, g_lastRoll); else ApplyMotion(frame, dt); }
+    if (layout == 1 && LayoutOk(frame)) {
+        V3 aim = norm(V3{frame[4], frame[5], frame[6]});            // where the game aims, before our motion
+        if (repeat) Rotate(frame, g_lastPitch, g_lastYaw, g_lastRoll); else ApplyMotion(frame, dt);
+        static float dotB = 0.f;                                     // eases in and out with aiming
+        if (!repeat) dotB = approach(dotB, g_aiming.load(std::memory_order_relaxed) ? 1.f : 0.f, 14.f, dt);
+        SightPush(aim, norm(V3{frame[4], frame[5], frame[6]}), 1.f + (S.dotSize - 1.f) * dotB, GetTickCount());
+    }
 }
 
 // ---------------------------------------------------------------- hook installation
@@ -516,20 +644,29 @@ static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w
 
 static void ScriptMain() {
     LoadSettings();
-    Log("FirstPersonPlus 3.0 loaded. FOV %g (aiming: %s), sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, "same as on foot", S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
+    Log("FirstPersonPlus 3.0 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
         if (!g_base) Log("ViceHook did not return the game base");
-        else { hooked = InstallHook(); if (hooked && S.vignette) InstallVignette(); }
+        else { hooked = InstallHook(); if (hooked) { if (S.vignette) InstallVignette(); InstallSightDot(); } }
         if (!hooked) Notify("FirstPersonPlus: could not hook the camera (see FirstPersonPlus.log)");
     }
+    uint64_t iniTime = SettingsTime(); DWORD iniCheck = GetTickCount();
     bool wasDown = false; int tick = 0; bool fpWarned = false; DWORD lastCheck = GetTickCount();
     for (;;) {
         bool down = S.toggleKey && GameFocused() && (GetAsyncKeyState(S.toggleKey) & 0x8000);
         if (down && !wasDown) { bool on = !g_on.load(); g_on.store(on); Notify(on ? "FirstPersonPlus ON" : "FirstPersonPlus OFF"); }
         wasDown = down;
 
+        if (GetTickCount() - iniCheck > 1000) {                      // settings saved while playing: use them now
+            iniCheck = GetTickCount();
+            uint64_t t = SettingsTime();
+            if (t && t != iniTime) {
+                iniTime = t; LoadSettings();
+                Log("settings read again: FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing);
+            }
+        }
         Ent ped = callE(N::PLAYER_PED_ID);
         if (callB(N::DOES_ENTITY_EXIST, ped)) {
             if (S.recoil > 0 && callB(N::IS_PED_SHOOTING, ped)) { static DWORD lastShot = 0; DWORD t = GetTickCount(); if (t - lastShot > 60) { g_shots.fetch_add(1); lastShot = t; } }
