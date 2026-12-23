@@ -3,7 +3,6 @@
 Improves **VODKA's first person** (F7) through **ViceHook** (Xbox Series 1.0.2.1 build):
 
 - **Fixed FOV** (120° by default) at all times: no zoom when aiming, and the same FOV in vehicles.
-- **Smaller sight dots** (experimental): reflex and holo dots keep a sensible size while aiming with the wide FOV.
 - **Bodycam-style motion**: step sway, a camera with weight that trails and slightly overshoots your turns, leaning into sideways movement, dipping when you brake or accelerate, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming and is toned down in vehicles. How soft it feels is adjustable.
 - **Lens vignette in first person**: the game's own dark aiming vignette, kept on while you are in first person. The game draws it itself, so it costs nothing and does not cause stutter.
 
@@ -30,7 +29,6 @@ It does not use a script camera: it edits the game's own camera frame at the sam
 |---|---|
 | `fov` | First-person FOV (horizontal degrees at 16:9). `0` = keep VODKA's FOV and the game's zoom |
 | `vehicle_fov` | `1` = the same fixed FOV in vehicles, `0` = leave vehicles alone |
-| `sight_fix` | `1` = smaller reflex/holo dots while aiming (experimental), `0` = off |
 | `sway` | Step sway and breathing |
 | `shake` | Hand shake |
 | `lag` | Inertia and tilt when turning |
@@ -40,13 +38,15 @@ It does not use a script camera: it edits the game's own camera frame at the sam
 
 `sway`, `shake`, `lag` and `recoil` are multipliers from 0 (off) to 2 (double).
 
-If the sight dots look wrong or aiming behaves oddly, set `sight_fix=0`. The mod writes what it sees to `FirstPersonPlus.log` next to it.
+The mod writes what it sees to `FirstPersonPlus.log` next to it.
+
+**Known issue:** reflex and holo sight dots look large while aiming. The game sizes them for its own zoomed aiming view, and the mod keeps the wide FOV instead.
 
 ## Changelog
 
 ### 3.0
 - The FOV now stays the same at all times: no zoom when aiming, and the fixed FOV also applies in vehicles (`vehicle_fov`).
-- Experimental fix for reflex and holo sight dots that were drawn huge while aiming with the wide FOV (`sight_fix`).
+- Aiming uses exactly the same FOV as walking around.
 - Smoother motion: new `smoothing` setting (default 1.5) that softens the filtering, slows and rounds the hand shake and removes most of the overshoot when you stop turning.
 - Motion is stepped by the game's own frame-rate cap (20/30/40/60) instead of the timing of the frame hand-off, so the sway no longer judders against the game's movement.
 - Bodycam motion now also works in vehicles, at a reduced strength.

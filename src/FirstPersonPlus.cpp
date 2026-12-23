@@ -4,8 +4,6 @@
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
 // frame (no script camera):
 //   - fixed first-person FOV at all times: on foot, aiming and in vehicles
-//   - (experimental) the fixed FOV is also given to the gameplay camera while aiming, so the game
-//     sizes reflex / holo sight dots for it (they were drawn huge: sized for the zoomed aiming FOV)
 //   - adjustable smoothing of the motion (setting "smoothing")
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
 //
@@ -87,7 +85,6 @@ struct Settings {
     float fov = 120.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
     float smoothing = 1.5f;      // 1 = as 2.0, higher = softer (filters slower, less jitter)
-    bool  sightFix = true;       // while aiming, the camera itself gets the fixed FOV (smaller sight dots)
     bool  vehicleFov = true;     // the fixed FOV in vehicles too
     bool  vignette = true;
 } S;
@@ -103,8 +100,7 @@ static const char* kDefaultIni =
 "fov=120\r\n"
 "; The FOV stays the same at all times. Also in vehicles: 1 = yes, 0 = leave vehicles alone\r\n"
 "vehicle_fov=1\r\n"
-"; Smaller reflex/holo dots while aiming (experimental): 1 = on, 0 = off\r\n"
-"sight_fix=1\r\n"
+
 "\r\n[Motion]\r\n"
 "; Multipliers: 0 = off, 1 = normal, 2 = double\r\n"
 "sway=1.0\r\n"
@@ -140,7 +136,6 @@ static void LoadSettings() {
     S.lag = flt("Motion", "lag", 1.f);    S.recoil = flt("Motion", "recoil", 1.f);
     S.vignette = flt("Effects", "vignette", 1.f) != 0.f;
     { float v = flt("Motion", "smoothing", 1.5f); S.smoothing = v < 0.5f ? 0.5f : (v > 4.f ? 4.f : v); }
-    S.sightFix = flt("Camera", "sight_fix", 1.f) != 0.f;
     S.vehicleFov = flt("Camera", "vehicle_fov", 1.f) != 0.f;
 }
 
@@ -435,23 +430,13 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
     int n = g_fpFrames.fetch_add(1);
     if (n == 0 || n == 120 || n == 600) DumpFrame(frame, "first person");
 
-    // Fixed FOV: always the same angle, aiming, on foot or in a vehicle (only if the frame still holds the
-    // untouched native lens)
-    if (S.fov > 0.f && memcmp(lens, &native, 4) == 0 && native >= 1.f && native <= 130.f) {
+    // Fixed FOV: exactly the same angle in every first-person frame, aiming, on foot or in a vehicle. The
+    // frame's FOV is written whatever the game (or another hook) put there, so aiming can never differ.
+    if (S.fov > 0.f && std::isfinite(*lens) && *lens >= 1.f && *lens <= 130.f) {
         float v = 2.f * atanf(tanf(S.fov * 0.5f * D2R) * (9.f / 16.f)) / D2R;
-        if (v >= 1.f && v <= 130.f) {
-            *lens = v;
-            // Sight dots: the game sizes them from the gameplay camera's own FOV (the zoomed aiming one), so
-            // with the wide picture they came out huge. While aiming on foot, that camera gets the fixed FOV too.
-            if (S.sightFix && !veh && g_aiming.load(std::memory_order_relaxed)) {
-                uintptr_t director = rd<uintptr_t>(g_base + T::DIRECTOR);
-                float* camLens = (float*)(director + 0x180 + T::FOV);
-                if (*camLens == native) *camLens = v;
-                static bool said = false;
-                if (!said) { said = true; Log("sight fix: the camera's aiming FOV %.1f set to %.1f while aiming", native, v); }
-            }
-        }
+        if (v >= 1.f && v <= 130.f) *lens = v;
     }
+    (void)native;
 
     int layout = g_layout.load(std::memory_order_relaxed);
     if (layout < 0) {
@@ -531,7 +516,7 @@ static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w
 
 static void ScriptMain() {
     LoadSettings();
-    Log("FirstPersonPlus 3.0 loaded. FOV %g (aiming: %s), sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.sightFix ? "fixed, sight fix" : "fixed", S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
+    Log("FirstPersonPlus 3.0 loaded. FOV %g (aiming: %s), sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, "same as on foot", S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
