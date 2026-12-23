@@ -1,9 +1,12 @@
-// FirstPersonPlus.asi 2.0 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
+// FirstPersonPlus.asi 3.0 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
 //
 // Hooks the same point VODKA uses for its first-person FOV (the hand-off of the final camera frame to the
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
 // frame (no script camera):
-//   - fixed first-person FOV (no zoom when aiming)
+//   - fixed first-person FOV at all times: on foot, aiming and in vehicles
+//   - (experimental) the fixed FOV is also given to the gameplay camera while aiming, so the game
+//     sizes reflex / holo sight dots for it (they were drawn huge: sized for the zoomed aiming FOV)
+//   - adjustable smoothing of the motion (setting "smoothing")
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
 //
 // Offsets and checks come from VODKA 0.7.0, apps/larp/src/first_person_fov.rs (GPL-3.0-or-later).
@@ -83,6 +86,9 @@ struct Settings {
     int   toggleKey = 'J';
     float fov = 120.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
+    float smoothing = 1.5f;      // 1 = as 2.0, higher = softer (filters slower, less jitter)
+    bool  sightFix = true;       // while aiming, the camera itself gets the fixed FOV (smaller sight dots)
+    bool  vehicleFov = true;     // the fixed FOV in vehicles too
     bool  vignette = true;
 } S;
 
@@ -92,15 +98,21 @@ static const char* kDefaultIni =
 "; Key to turn the mod on/off\r\n"
 "toggle_key=J\r\n"
 "\r\n[Camera]\r\n"
-"; First-person FOV, horizontal degrees at 16:9 (like VODKA's setting). It does not zoom when aiming.\r\n"
+"; First-person FOV, horizontal degrees at 16:9 (like VODKA's setting). It never zooms, aiming or in vehicles.\r\n"
 "; 0 = leave the FOV alone (keeps VODKA's FOV and the game's zoom)\r\n"
 "fov=120\r\n"
+"; The FOV stays the same at all times. Also in vehicles: 1 = yes, 0 = leave vehicles alone\r\n"
+"vehicle_fov=1\r\n"
+"; Smaller reflex/holo dots while aiming (experimental): 1 = on, 0 = off\r\n"
+"sight_fix=1\r\n"
 "\r\n[Motion]\r\n"
 "; Multipliers: 0 = off, 1 = normal, 2 = double\r\n"
 "sway=1.0\r\n"
 "shake=1.0\r\n"
 "lag=1.0\r\n"
 "recoil=1.0\r\n"
+"; Smoothing: 1 = as version 2.0, higher = softer and less jittery (1 to 3)\r\n"
+"smoothing=1.5\r\n"
 "\r\n[Effects]\r\n"
 "; Lens vignette in first person: the game's own dark aiming vignette, kept on in first person (1 = on, 0 = off).\r\n"
 "; Needs VODKA's \"Aim & Speed Vignette\" option on.\r\n"
@@ -127,6 +139,9 @@ static void LoadSettings() {
     S.sway = flt("Motion", "sway", 1.f);  S.shake = flt("Motion", "shake", 1.f);
     S.lag = flt("Motion", "lag", 1.f);    S.recoil = flt("Motion", "recoil", 1.f);
     S.vignette = flt("Effects", "vignette", 1.f) != 0.f;
+    { float v = flt("Motion", "smoothing", 1.5f); S.smoothing = v < 0.5f ? 0.5f : (v > 4.f ? 4.f : v); }
+    S.sightFix = flt("Camera", "sight_fix", 1.f) != 0.f;
+    S.vehicleFov = flt("Camera", "vehicle_fov", 1.f) != 0.f;
 }
 
 // ---------------------------------------------------------------- shared state (script <-> camera)
@@ -173,6 +188,20 @@ static bool GameplayFirstPersonLens(float& native) {
     if (!view || rd<uintptr_t>(view) != b + T::VIEW_VTABLE || rd<uint32_t>(view + T::VIEW_MODE) != 2) return false;
     native = rd<float>(director + 0x180 + T::FOV);
     return true;
+}
+
+// The view mode alone (2 = first person), for vehicles, where the camera set-up differs.
+static uint32_t ViewMode() {
+    auto viewState = (uintptr_t(*)())(g_base + T::VIEW_STATE);
+    uintptr_t view = viewState();
+    if (!view || rd<uintptr_t>(view) != g_base + T::VIEW_VTABLE) return 0xFFFFFFFFu;
+    return rd<uint32_t>(view + T::VIEW_MODE);
+}
+static void LogCameraSetup(const char* why) {
+    uintptr_t b = g_base;
+    uintptr_t gameplay = rd<uintptr_t>(b + T::GAMEPLAY), director = rd<uintptr_t>(b + T::DIRECTOR);
+    Log("%s: view mode %u, directors %u, director is gameplay %d, cameras %u, class %08x", why, ViewMode(),
+        rd<uint32_t>(b + T::DIRECTORS), (int)(director == gameplay), rd<uint32_t>(b + T::CAMERAS), rd<uint32_t>(b + T::CAMERA_CLASS));
 }
 
 // ---- math
@@ -229,7 +258,7 @@ static void ApplyMotion(float* f, float dt) {
     static V3 velS{0, 0, 0};
     V3 velRaw = (P - lastP) * (1.f / dt);
     if (len(velRaw) > 40.f) velRaw = velS;                       // spike (repeated / skipped frame): ignore
-    velS = velS + (velRaw - velS) * (1.f - expf(-14.f * dt));
+    velS = velS + (velRaw - velS) * (1.f - expf(-14.f / S.smoothing * dt));
     V3 vel = velS;
     // this frame's turn (degrees/s) from the forward vector
     float yawNow = atan2f(-F.x, F.y), yawPrev = atan2f(-lastF.x, lastF.y);
@@ -264,19 +293,21 @@ static void ApplyMotion(float* f, float dt) {
     float brP = sinf(t * 1.6f) * 1.0f * idle * S.sway * aimDamp, brR = sinf(t * 0.8f + 1.f) * 0.6f * idle * S.sway * aimDamp;
     // hand shake
     float shA = (0.4f + 0.8f * clampf(speedS / 6.f, 0.f, 1.f)) * S.shake * aimDamp;
-    float shP = noise1(t * 1.3f, 1.3f) * shA, shY = noise1(t * 1.1f, 4.7f) * shA * 0.8f, shR = noise1(t * 0.9f, 9.1f) * shA;
+    float shT = t / (0.6f + 0.4f * S.smoothing);                 // slower, rounder hand shake when smoother
+    float shP = noise1(shT * 1.3f, 1.3f) * shA, shY = noise1(shT * 1.1f, 4.7f) * shA * 0.8f, shR = noise1(shT * 0.9f, 9.1f) * shA;
     // turn inertia: the view lags a little behind and tilts
     // mouse turn rate arrives in steps (one value per real frame): smooth it before use
     static float rateYawS = 0, ratePitchS = 0;
     float rateYaw = clampf(dYaw / dt / D2R, -720.f, 720.f), ratePitch = clampf(dPitch / dt / D2R, -720.f, 720.f);   // degrees/s
-    rateYawS = approach(rateYawS, rateYaw, 7.f, dt); ratePitchS = approach(ratePitchS, ratePitch, 7.f, dt);
+    rateYawS = approach(rateYawS, rateYaw, 7.f / S.smoothing, dt); ratePitchS = approach(ratePitchS, ratePitch, 7.f / S.smoothing, dt);
     // the camera has mass: it trails the mouse, then catches up with a small overshoot (Bodycam-style weight)
     static Spring sLagY, sLagP;
     {
         float tY = clampf(-rateYawS * 0.04f, -8.f, 8.f) * S.lag * aimDamp;
         float tP = clampf(-ratePitchS * 0.03f, -5.f, 5.f) * S.lag * aimDamp;
         sLagY.x -= tY; sLagP.x -= tP;                       // spring toward the target offset
-        sLagY.step(38.f, 8.6f, dt); sLagP.step(38.f, 8.6f, dt);   // damping ratio ~0.7: one soft overshoot
+        { float dmp = 8.6f + 3.f * (S.smoothing - 1.f); if (dmp > 12.3f) dmp = 12.3f;    // smoother: less overshoot (ratio 0.7 -> 1)
+          sLagY.step(38.f, dmp, dt); sLagP.step(38.f, dmp, dt); }
         sLagY.x += tY; sLagP.x += tP;
         lagYaw = clampf(sLagY.x, -10.f, 10.f); lagPitch = clampf(sLagP.x, -7.f, 7.f);
     }
@@ -308,7 +339,7 @@ static void ApplyMotion(float* f, float dt) {
     if (inVeh) { pitch *= 0.4f; yaw *= 0.4f; roll *= 0.4f; }
     // final filter: removes frame-to-frame jumps without slowing the motion
     static float oP = 0, oY = 0, oR = 0;
-    oP = approach(oP, pitch, 9.f, dt); oY = approach(oY, yaw, 9.f, dt); oR = approach(oR, roll, 9.f, dt);
+    { float fr = 9.f / S.smoothing; oP = approach(oP, pitch, fr, dt); oY = approach(oY, yaw, fr, dt); oR = approach(oR, roll, fr, dt); }
     pitch = oP; yaw = oY; roll = oR;
 
     g_lastPitch = pitch; g_lastYaw = yaw; g_lastRoll = roll;
@@ -364,10 +395,18 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
     float native;
     bool fp = GameplayFirstPersonLens(native);
     bool on = g_on.load(std::memory_order_relaxed);
-    if (g_vigOurs) *g_vigOurs = (fp && on && S.vignette) ? 1 : *g_vigGame;   // first person: the game's vignette stays on
-    if (!on || !fp) return;
     float* frame = frameLens;                                   // RCX points at the frame; the FOV is at +0x50
     float* lens = (float*)((uintptr_t)frame + T::FOV);
+    // In a vehicle the camera set-up is not the single on-foot one; first person there is the view mode
+    bool veh = false;
+    if (!fp && on && S.vehicleFov && g_inVeh.load(std::memory_order_relaxed)) {
+        static DWORD lastLog = 0;
+        uint32_t mode = ViewMode();
+        if (mode == 2) { veh = true; native = *lens; fp = true; }
+        if (GetTickCount() - lastLog > 15000) { lastLog = GetTickCount(); LogCameraSetup(veh ? "vehicle first person: fixed FOV on" : "in a vehicle, not first person"); }
+    }
+    if (g_vigOurs) *g_vigOurs = (fp && on && S.vignette) ? 1 : *g_vigGame;   // first person: the game's vignette stays on
+    if (!on || !fp) return;
 
     static LARGE_INTEGER fq, last; LARGE_INTEGER now; QueryPerformanceCounter(&now);
     if (!fq.QuadPart) { QueryPerformanceFrequency(&fq); last = now; }
@@ -376,19 +415,42 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
     // offsets instead of stepping the motion with a tiny dt, which made the speed estimate jump.
     bool repeat = rawDt < 0.003f;
     if (!repeat) last = now;
-    // Smoothed frame time: an uneven frame rate no longer makes the motion speed up and slow down.
-    static float dtS = 1.f / 30.f;
+    // Game-clock time step: the title runs its clock in whole steps of its frame-rate cap (VODKA: 20/30/40/60).
+    // Stepping the motion by that fixed step, instead of by when this thread happened to run, keeps every
+    // frame's offset evenly spaced, so the sway does not judder against the game's own movement.
+    static float step = 1.f / 30.f; static int stepVotes[4] = {0, 0, 0, 0};
+    static const float steps[4] = {1.f / 20.f, 1.f / 30.f, 1.f / 40.f, 1.f / 60.f};
     float dt = clampf(rawDt, 1.f / 240.f, 0.1f);
-    if (!repeat) dtS = dtS + (dt - dtS) * 0.2f;
-    dt = dtS;
+    if (!repeat) {
+        int best = 1; float bd = 1e9f;
+        for (int i = 0; i < 4; ++i) { float d = fabsf(dt - steps[i]); if (d < bd) { bd = d; best = i; } }
+        for (int i = 0; i < 4; ++i) stepVotes[i] = (i == best) ? (stepVotes[i] < 240 ? stepVotes[i] + 1 : 240) : (stepVotes[i] > 0 ? stepVotes[i] - 1 : 0);
+        int top = 1; for (int i = 0; i < 4; ++i) if (stepVotes[i] > stepVotes[top]) top = i;
+        step = steps[top];
+    }
+    // a long frame (hitch) advances by whole steps, so the motion catches up instead of freezing then jumping
+    float nSteps = roundf(dt / step); if (nSteps < 1.f) nSteps = 1.f; if (nSteps > 4.f) nSteps = 4.f;
+    dt = step * nSteps;
 
     int n = g_fpFrames.fetch_add(1);
     if (n == 0 || n == 120 || n == 600) DumpFrame(frame, "first person");
 
-    // Fixed FOV: always the same angle, aiming or not (only if the frame still holds the untouched native lens)
+    // Fixed FOV: always the same angle, aiming, on foot or in a vehicle (only if the frame still holds the
+    // untouched native lens)
     if (S.fov > 0.f && memcmp(lens, &native, 4) == 0 && native >= 1.f && native <= 130.f) {
         float v = 2.f * atanf(tanf(S.fov * 0.5f * D2R) * (9.f / 16.f)) / D2R;
-        if (v >= 1.f && v <= 130.f) *lens = v;
+        if (v >= 1.f && v <= 130.f) {
+            *lens = v;
+            // Sight dots: the game sizes them from the gameplay camera's own FOV (the zoomed aiming one), so
+            // with the wide picture they came out huge. While aiming on foot, that camera gets the fixed FOV too.
+            if (S.sightFix && !veh && g_aiming.load(std::memory_order_relaxed)) {
+                uintptr_t director = rd<uintptr_t>(g_base + T::DIRECTOR);
+                float* camLens = (float*)(director + 0x180 + T::FOV);
+                if (*camLens == native) *camLens = v;
+                static bool said = false;
+                if (!said) { said = true; Log("sight fix: the camera's aiming FOV %.1f set to %.1f while aiming", native, v); }
+            }
+        }
     }
 
     int layout = g_layout.load(std::memory_order_relaxed);
@@ -469,7 +531,7 @@ static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w
 
 static void ScriptMain() {
     LoadSettings();
-    Log("FirstPersonPlus 2.0 loaded. FOV %g, sway %g shake %g lag %g recoil %g, vignette %d", S.fov, S.sway, S.shake, S.lag, S.recoil, (int)S.vignette);
+    Log("FirstPersonPlus 3.0 loaded. FOV %g (aiming: %s), sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.sightFix ? "fixed, sight fix" : "fixed", S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
