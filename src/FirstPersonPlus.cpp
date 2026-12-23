@@ -1,4 +1,4 @@
-// FirstPersonPlus.asi 3.0 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
+// FirstPersonPlus.asi 2.0 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
 //
 // Hooks the same point VODKA uses for its first-person FOV (the hand-off of the final camera frame to the
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
@@ -86,7 +86,7 @@ struct Settings {
     int   toggleKey = 'J';
     float fov = 120.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
-    float smoothing = 1.5f;      // 1 = as 2.0, higher = softer (filters slower, less jitter)
+    float smoothing = 1.5f;      // 1 = light, higher = softer (filters slower, less jitter)
     bool  vehicleFov = true;     // the fixed FOV in vehicles too
     float dotSize = 0.4f;        // reflex / holo sight dot while aiming: 1 = the game's size
     bool  vignette = true;
@@ -112,7 +112,7 @@ static const char* kDefaultIni =
 "shake=1.0\r\n"
 "lag=1.0\r\n"
 "recoil=1.0\r\n"
-"; Smoothing: 1 = as version 2.0, higher = softer and less jittery (1 to 3)\r\n"
+"; Smoothing: 1 = light, higher = softer and less jittery (1 to 3)\r\n"
 "smoothing=1.5\r\n"
 "\r\n[Effects]\r\n"
 "; Lens vignette in first person: the game's own dark aiming vignette, kept on in first person (1 = on, 0 = off).\r\n"
@@ -644,7 +644,7 @@ static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w
 
 static void ScriptMain() {
     LoadSettings();
-    Log("FirstPersonPlus 3.0 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
+    Log("FirstPersonPlus 2.0 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;

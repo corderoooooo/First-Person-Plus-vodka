@@ -35,7 +35,7 @@ It does not use a script camera: it edits the game's own camera frame at the sam
 | `shake` | Hand shake |
 | `lag` | Inertia and tilt when turning |
 | `recoil` | Recoil when shooting |
-| `smoothing` | How soft the motion is: `1` = as in 2.0, higher = softer and less jittery (1 to 3, default 1.5) |
+| `smoothing` | How soft the motion is: `1` = light, higher = softer and less jittery (1 to 3, default 1.5) |
 | `vignette` | First-person lens vignette (`1` on, `0` off). Needs VODKA's **Aim & Speed Vignette** option on (F10 → Picture) |
 
 `sway`, `shake`, `lag` and `recoil` are multipliers from 0 (off) to 2 (double).
@@ -46,21 +46,15 @@ The mod writes what it sees to `FirstPersonPlus.log` next to it.
 
 ## Changelog
 
-### 3.0
-- The FOV now stays the same at all times: no zoom when aiming, and the fixed FOV also applies in vehicles (`vehicle_fov`).
-- Aiming uses exactly the same FOV as walking around.
-- Smaller reflex and holo sight dots while aiming, adjustable with `sight_dot_size`.
-- Settings are read again when you save the file, without restarting the game.
-- Smoother motion: new `smoothing` setting (default 1.5) that softens the filtering, slows and rounds the hand shake and removes most of the overshoot when you stop turning.
-- Motion is stepped by the game's own frame-rate cap (20/30/40/60) instead of the timing of the frame hand-off, so the sway no longer judders against the game's movement.
-- Bodycam motion now also works in vehicles, at a reduced strength.
-
 ### 2.0
+- The FOV now stays exactly the same at all times: walking, aiming and in vehicles (`vehicle_fov`).
+- Smaller reflex and holo sight dots while aiming, adjustable with `sight_dot_size`.
 - Bodycam-style camera weight: the view trails your turns and catches up with a slight overshoot.
 - Leans into sideways movement and dips when you brake or accelerate.
-- Stronger, smoother motion (no more wobble or jerky shakes).
-- First-person lens vignette drawn by the game itself (no overlay, no stutter).
-- Removed the old overlay vignette.
+- Stronger, smoother motion, with a `smoothing` setting (default 1.5) for how soft it feels. It also works in vehicles, at a reduced strength.
+- Motion is stepped by the game's own frame-rate cap (20/30/40/60), so the sway does not judder against the game's movement.
+- First-person lens vignette drawn by the game itself (no overlay, no stutter). Removed the old overlay vignette.
+- Settings are read again when you save the file, without restarting the game.
 
 ### 1.0
 - Fixed first-person FOV (no zoom when aiming) and bodycam-style motion on VODKA's first person.
