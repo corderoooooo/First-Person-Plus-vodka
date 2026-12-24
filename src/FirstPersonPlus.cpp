@@ -8,7 +8,7 @@
 //     that pass is drawn smaller, around the aim point (setting "sight_dot_size")
 //   - adjustable smoothing of the motion (setting "smoothing")
 //   - the view stays steady while getting in and out of a vehicle (setting "steady_exit")
-//   - in-game menu for every setting, live (setting "menu_key", P by default)
+//   - in-game menu for every setting, live (setting "menu_key", U by default)
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
 //
 // Offsets and checks come from VODKA 0.7.0, apps/larp/src/first_person_fov.rs (GPL-3.0-or-later).
@@ -114,7 +114,7 @@ const uint64_t CAM_SET_GAMEPLAY_WORLD_HEADING = 0x224E1DBA852E7778;  // (radians
 // ---------------------------------------------------------------- settings
 struct Settings {
     bool  enabled = true;        // the menu's Mod switch
-    int   menuKey = 'P', menuMods = 0;   // 1 Shift, 2 Ctrl, 4 Alt held with it
+    int   menuKey = 'U', menuMods = 0;   // 1 Shift, 2 Ctrl, 4 Alt held with it
     float fov = 125.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
     float smoothing = 1.5f;      // 1 = light, higher = softer (filters slower, less jitter)
@@ -130,7 +130,7 @@ static const char* kDefaultIni =
 "; The mod on or off: 1 = on, 0 = off (the menu changes it)\r\n"
 "enabled=1\r\n"
 "; Key that opens the in-game menu: a key, or Shift+, Ctrl+ or Alt+ a key (none = no menu)\r\n"
-"menu_key=P\r\n"
+"menu_key=U\r\n"
 "\r\n[Camera]\r\n"
 "; First-person FOV, horizontal degrees at 16:9 (like VODKA's setting). It never zooms, aiming or in vehicles.\r\n"
 "; 0 = leave the FOV alone (keeps VODKA's FOV and the game's zoom)\r\n"
@@ -160,10 +160,10 @@ static int ParseKey(const char* k) {
     if ((k[0] == 'F' || k[0] == 'f') && k[1] >= '1' && k[1] <= '9') { int n = atoi(k + 1); if (n >= 1 && n <= 24) return VK_F1 + n - 1; }
     if (!k[1]) { char c = k[0]; if (c >= 'a' && c <= 'z') c -= 32; if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return c; }
     if (!_stricmp(k, "none")) return 0;
-    return 'P';
+    return 'U';
 }
 
-// "P", "Ctrl+K", "Shift+F8"
+// "U", "Ctrl+K", "Shift+F8"
 static void ParseCombo(const char* k, int& key, int& mods) {
     mods = 0;
     for (;;) {
@@ -185,7 +185,7 @@ static void LoadSettings() {
         char d[32]; snprintf(d, sizeof d, "%g", def); GetPrivateProfileStringA(sec, key, d, b, sizeof b, ini);
         float v = (float)atof(b); return v >= lo ? (v <= hi ? v : hi) : lo; };
     n.enabled = flt("General", "enabled", 1.f, 0.f, 1.f) != 0.f;
-    GetPrivateProfileStringA("General", "menu_key", "P", b, sizeof b, ini); ParseCombo(b, n.menuKey, n.menuMods);
+    GetPrivateProfileStringA("General", "menu_key", "U", b, sizeof b, ini); ParseCombo(b, n.menuKey, n.menuMods);
     n.fov = flt("Camera", "fov", 125.f, 0.f, 130.f);
     if (n.fov != 0.f && n.fov < 60.f) n.fov = 60.f;
     n.vehicleFov = flt("Camera", "vehicle_fov", 1.f, 0.f, 1.f) != 0.f;
