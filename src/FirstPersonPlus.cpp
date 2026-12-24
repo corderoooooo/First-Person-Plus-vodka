@@ -1,4 +1,4 @@
-// FirstPersonPlus.asi 2.1 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
+// FirstPersonPlus.asi 2.2 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
 //
 // Hooks the same point VODKA uses for its first-person FOV (the hand-off of the final camera frame to the
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
@@ -108,7 +108,7 @@ const uint64_t GET_VEHICLE_PED_IS_USING = 0xE5D157829F6B52FE;        // (ped, fa
 const uint64_t GET_ENTITY_COORDS = 0x6C660BB25792A0F9;               // (entity, false) -> x, y, z floats
 const uint64_t GET_ENTITY_SPEED = 0x5ACC207E04945AEF;
 const uint64_t GET_ENTITY_HEADING = 0x91D0AAF83DCF226A;              // radians, 0 to 2 pi, counter-clockwise like our own
-const uint64_t CAM_SET_GAMEPLAY_WORLD_HEADING = 0x224E1DBA852E7778;  // (radians, 0 = at once, false)
+const uint64_t CAM_SET_GAMEPLAY_WORLD_HEADING = 0x224E1DBA852E7778;  // (radians, 0 = at once, true = not a camera cut)
 }
 
 // ---------------------------------------------------------------- settings
@@ -218,6 +218,8 @@ static std::atomic<int>   g_layout{-1};        // -1 unchecked, 0 not recognised
 
 // ---------------------------------------------------------------- camera hook (title 1.0.2.1)
 namespace T {
+const uintptr_t FRAME_FLAGS = 0xa4;           // of the camera frame: 16 bits
+const uint16_t  FLAG_CUT = 8;                  // the picture jumped: the renderer drops its history
 const uintptr_t PUBLISH_CALL = 0x00c6cb20;
 const uintptr_t PUBLISH      = 0x00f51cb0;
 const uintptr_t STACK_FRAME  = 0x1d0;
@@ -614,6 +616,7 @@ static std::atomic<int>   g_move{MOVE_NONE};                     // script: the 
 static std::atomic<float> g_vehHeading{0};                       // script: which way that vehicle points
 static std::atomic<bool>  g_exitActive{false};                   // camera: the view is being steadied
 static std::atomic<float> g_exitHeading{0}, g_exitOff{0}, g_exitWorst{0};
+static std::atomic<int>   g_cuts{0}, g_held{0};                  // camera: steadied frames the game marked as a cut, and all of them
 static std::atomic<int>   g_blended{0};                          // camera: frames kept through a camera blend
 static std::atomic<DWORD> g_exitFrame{0};                        // when the camera last steadied a frame
 
@@ -699,6 +702,18 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
             if (g_exit.off != 0.f) TurnWorld(frame, g_exit.off);
             if (g_exit.offP != 0.f) PitchBy(frame, g_exit.offP);
             g_calm = g_exit.calm;
+            // The game also marks its own switch between the on-foot and vehicle cameras as a cut. The picture we show
+            // runs on smoothly, so that is only true if the camera also moved: then the mark stays.
+            {
+                static V3 lastP{0, 0, 0}; static bool lastHeld = false;
+                V3 p{frame[12], frame[13], frame[14]}; bool held = g_exit.mode != MOVE_NONE;
+                if (held) {
+                    uint16_t* flags = (uint16_t*)((uintptr_t)frame + T::FRAME_FLAGS);
+                    g_held.fetch_add(1);
+                    if (*flags & T::FLAG_CUT) { g_cuts.fetch_add(1); if (lastHeld && len(p - lastP) < 0.6f) *flags &= (uint16_t)~T::FLAG_CUT; }
+                }
+                lastP = p; lastHeld = held;
+            }
         }
         V3 aim = norm(V3{frame[4], frame[5], frame[6]});            // where the game aims, before our motion
         if (repeat) Rotate(frame, g_lastPitch, g_lastYaw, g_lastRoll); else ApplyMotion(frame, dt);
@@ -831,15 +846,17 @@ static void SteadyExit(Ent ped, bool exists) {
         if (veh.a && (in || wants)) g_vehHeading.store(callF(N::GET_ENTITY_HEADING, veh));
         else if (now == MOVE_IN && !was) now = MOVE_NONE;                         // nothing to look at yet
     }
-    if (now && !was) { asked = 0; began = GetTickCount(); g_blended.store(0); }
+    if (now && !was) { asked = 0; began = GetTickCount(); g_blended.store(0); g_cuts.store(0); g_held.store(0); }
     g_move.store(now);
-    // only while the picture really is in first person and steadied, and only if the game's camera looks elsewhere
-    if (now && g_exitActive.load() && GetTickCount() - g_exitFrame.load() < 100 && fabsf(g_exitOff.load()) > 1.5f * D2R) {
-        call(N::CAM_SET_GAMEPLAY_WORLD_HEADING, g_exitHeading.load(), 0.f, false); ++asked;
+    // Only while the picture really is in first person and steadied. Every tick, so the game's camera stays with the
+    // picture instead of swinging away and being pulled back. The last argument matters: without it every request
+    // counts as a camera cut, and the renderer throws away its history (stutter, artifacts, broken frame generation).
+    if (now && g_exitActive.load() && GetTickCount() - g_exitFrame.load() < 100) {
+        call(N::CAM_SET_GAMEPLAY_WORLD_HEADING, g_exitHeading.load(), 0.f, true); ++asked;
     }
     if (was && !now && g_exitActive.load())
-        Log("%s a vehicle: %.1f s, the game's camera turned up to %.0f degrees away, %.0f left at the end (asked it back %d times, %d blended frames%s)",
-            was == MOVE_IN ? "got in" : "got out of", (GetTickCount() - began) / 1000.f, g_exitWorst.load() / D2R, fabsf(g_exitOff.load()) / D2R, asked, g_blended.load(),
+        Log("%s a vehicle: %.1f s, the game's camera turned up to %.0f degrees away, %.0f left at the end (%d requests, %d frames, %d marked as a cut, %d blended%s)",
+            was == MOVE_IN ? "got in" : "got out of", (GetTickCount() - began) / 1000.f, g_exitWorst.load() / D2R, fabsf(g_exitOff.load()) / D2R, asked, g_held.load(), g_cuts.load(), g_blended.load(),
             was == MOVE_OUT && sit ? ", still in it" : "");
     was = now;
 }
@@ -925,7 +942,7 @@ static void MenuDraw(float aspect, DWORD now, bool firstPerson) {
     bool on = S.enabled;                                                   // the dot blinks while it is running
     if (!on || (now / 700) % 2 == 0) disc(X + PAD + 0.017f, Y + 0.0568f, 0.0125f, on ? RED : GREY);
     text("VICam", X + PAD + 0.040f, Y + 0.032f, 0.034f, TEXT, 0);
-    text("2.1", X + W - PAD - 0.004f, Y + 0.043f, 0.018f, DIM, 2);
+    text("2.2", X + W - PAD - 0.004f, Y + 0.043f, 0.018f, DIM, 2);
     float y = Y + HEAD;
     for (int i = 0; i < ITEMS; ++i) {
         const Item& it = kItems[i];
@@ -1027,7 +1044,7 @@ static bool MenuTick() {
 
 static void ScriptMain() {
     LoadSettings();
-    Log("VICam 2.1 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
+    Log("VICam 2.2 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
