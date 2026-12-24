@@ -13,6 +13,8 @@ A bodycam-style first person (formerly *First Person Plus*). It improves **VODKA
 
 It does not use a script camera: it edits the game's own camera frame at the same point VODKA uses for its first-person FOV, chaining in front of VODKA's hook. That means no added latency, the weapon wheel keeps working and the game's aim is unchanged (the motion is visual only).
 
+**New here?** Go to [Installation](#installation), then follow the [Tutorial](#tutorial).
+
 ## Requirements
 
 - Xbox Series **1.0.2.1** build with **VODKA** (tested with 0.7.0 and 0.8.1).
@@ -28,22 +30,73 @@ It does not use a script camera: it edits the game's own camera frame at the sam
    The files keep their original names, so a new version replaces the old one.
 3. Start the game and turn on VODKA's first person with **F7**.
 
-**F1** opens the menu, where you change every setting and turn the mod on or off. Do not reload ViceHook plugins while the game is running: this mod patches live game code. Close and reopen the game to update the mod.
+Do not reload ViceHook plugins while the game is running: this mod patches live game code. Close and reopen the game to update the mod.
 
-## In-game menu
+## Tutorial
 
-Press **F1**. Changes show at once and are saved to `FirstPersonPlus.ini` by themselves.
+### 1. Go into first person
 
-| Keyboard | Controller | |
+Load your game and press **F7** (VODKA's first person). VICam is already on: you should see a wider view, and the camera should move with your steps.
+
+### 2. Open the menu
+
+Press **F1**.
+
+<img src="assets/menu.png" alt="Preview of the VICam menu" width="300">
+
+| Keyboard | Controller | What it does |
 |---|---|---|
 | Up / Down | D-pad up / down | Choose a setting |
 | Left / Right (hold to go faster) | D-pad left / right | Change it |
-| Enter | A / Cross | Switch on or off, reset |
-| Backspace or F1 | B / Circle | Close |
+| Enter | A / Cross | Switch on or off |
+| Backspace or F1 | B / Circle | Close the menu |
 
-You can still walk, look around and shoot while it is open. Set `menu_key` in the ini to use another key, for example `F8` or `Ctrl+K`.
+The menu opens with the keyboard; the controller works once it is open. You can still walk, look around and shoot, so you see each change as you make it. Changes save by themselves.
+
+### 3. Set how wide you see
+
+Move to **Field of view** and press Left or Right. The default is 125°. Lower it if the edges look too stretched, raise it to see more. Going below 60 gives you back the game's own view.
+
+### 4. Set how much the camera moves
+
+Walk, run and turn while you change these:
+
+- **Step sway**: head movement from steps and breathing.
+- **Hand shake**: the small movement of a hand-held camera.
+- **Turn weight**: how much the camera trails your turns.
+- **Recoil**: the kick when you shoot.
+- **Smoothing**: higher is softer and less jittery.
+
+Not sure where to start? Try one of these and adjust from there:
+
+| Style | Step sway | Hand shake | Turn weight | Recoil | Smoothing |
+|---|---|---|---|---|---|
+| Calm (if you get motion sick) | 30% | 20% | 50% | 60% | 2.0 |
+| Normal (the defaults) | 100% | 100% | 100% | 100% | 1.5 |
+| Strong bodycam | 200% | 200% | 100% | 200% | 1.5 |
+
+### 5. Adjust your sights
+
+Aim with a reflex or holo sight and change **Sight dot size** until the dot is comfortable. 100% is the game's own size.
+
+### 6. Turn it off, or start again
+
+- **Mod** (first line) turns everything off or on. It is remembered the next time you play.
+- **Reset to defaults** (last line): press Enter twice.
+
+### If something doesn't work
+
+| Problem | What to do |
+|---|---|
+| F1 does nothing | Check that `FirstPersonPlus.asi` is in the same `mods` folder as `ViceHook.dll`, then restart the game. If another program uses F1, change `menu_key` in the ini, for example to `F8` or `Ctrl+K` |
+| The menu opens but nothing changes | Press **F7** to go into first person, and check that **Mod** is on |
+| The vignette doesn't show | Turn on VODKA's **Aim & Speed Vignette** (F10 → Picture) |
+| The arrow keys also move another mod's menu | Close the other menu first |
+| Anything else | Open an [issue](../../issues) and attach `FirstPersonPlus.log` from the `mods` folder |
 
 ## Settings (`FirstPersonPlus.ini`)
+
+The menu changes all of these except `menu_key`. You can also edit the file by hand.
 
 | Option | What it does |
 |---|---|
@@ -60,7 +113,7 @@ You can still walk, look around and shoot while it is open. Set `menu_key` in th
 | `smoothing` | How soft the motion is: `1` = light, higher = softer and less jittery (1 to 3, default 1.5) |
 | `vignette` | First-person lens vignette (`1` on, `0` off). Needs VODKA's **Aim & Speed Vignette** option on (F10 → Picture) |
 
-`sway`, `shake`, `lag` and `recoil` are multipliers from 0 (off) to 2 (double).
+`sway`, `shake`, `lag` and `recoil` are multipliers: 0 = off, 1 = normal, 2 = double. The menu shows them as percentages, up to 300%.
 
 Changes to these settings are picked up about a second after you save the file, while the game runs.
 
