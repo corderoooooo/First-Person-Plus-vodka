@@ -7,6 +7,7 @@ A bodycam-style first person (formerly *First Person Plus*). It improves **VODKA
 - **Fixed FOV** (125° by default) at all times: no zoom when aiming, and the same FOV in vehicles.
 - **Smaller reflex and holo sight dots** while aiming: with a wide FOV the game draws them very large. Only the dot is resized; the FOV, the weapon and the sight stay as they are.
 - **Steady view in and out of vehicles**: getting in is one smooth turn to the front, and getting out keeps you looking the same way, instead of the camera spinning round.
+- **The gun stays forward**: when you stop aiming, a rifle or shotgun keeps pointing ahead instead of swinging sideways across the picture.
 - **In-game menu** (**U**) to change every setting while you play.
 - **Bodycam-style motion**: step sway, a camera with weight that trails and slightly overshoots your turns, leaning into sideways movement, dipping when you brake or accelerate, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming and is toned down in vehicles. How soft it feels is adjustable.
 - **Lens vignette in first person**: the game's own dark aiming vignette, kept on while you are in first person. The game draws it itself, so it costs nothing and does not cause stutter.
@@ -105,6 +106,7 @@ The menu changes all of these except `menu_key`. You can also edit the file by h
 | `fov` | First-person FOV (horizontal degrees at 16:9). `0` = keep VODKA's FOV and the game's zoom |
 | `vehicle_fov` | `1` = the same fixed FOV in vehicles, `0` = leave vehicles alone |
 | `steady_exit` | `1` = steady view while getting in and out of vehicles, `0` = the game's own behaviour |
+| `keep_gun_forward` | `1` = a rifle or shotgun is lowered straight down when you stop aiming, `0` = the game's own move |
 | `sight_dot_size` | Size of the reflex / holo dot while aiming: `1` = the game's own size, `0.4` = 40% of it (0.1 to 1, default 0.4) |
 | `sway` | Step sway and breathing |
 | `shake` | Hand shake |
@@ -120,6 +122,9 @@ Changes to these settings are picked up about a second after you save the file, 
 The mod writes what it sees to `FirstPersonPlus.log` next to it.
 
 ## Changelog
+
+### 2.3
+- A rifle or shotgun no longer swings sideways across the picture when you stop aiming (`keep_gun_forward`).
 
 ### 2.2
 - Fixed stutter and visual artifacts while getting in and out of vehicles.
