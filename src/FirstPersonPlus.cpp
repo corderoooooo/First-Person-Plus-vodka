@@ -8,7 +8,7 @@
 //     that pass is drawn smaller, around the aim point (setting "sight_dot_size")
 //   - adjustable smoothing of the motion (setting "smoothing")
 //   - the view stays put while getting out of a vehicle (setting "steady_exit")
-//   - in-game menu for every setting, live (setting "menu_key", Shift+J by default)
+//   - in-game menu for every setting, live (setting "menu_key", F1 by default)
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
 //
 // Offsets and checks come from VODKA 0.7.0, apps/larp/src/first_person_fov.rs (GPL-3.0-or-later).
@@ -107,8 +107,8 @@ const uint64_t CAM_SET_GAMEPLAY_WORLD_HEADING = 0x224E1DBA852E7778;  // (radians
 
 // ---------------------------------------------------------------- settings
 struct Settings {
-    int   toggleKey = 'J';
-    int   menuKey = 'J', menuMods = 1;   // 1 Shift, 2 Ctrl, 4 Alt held with it
+    bool  enabled = true;        // the menu's Mod switch
+    int   menuKey = VK_F1, menuMods = 0;   // 1 Shift, 2 Ctrl, 4 Alt held with it
     float fov = 125.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
     float smoothing = 1.5f;      // 1 = light, higher = softer (filters slower, less jitter)
@@ -121,10 +121,10 @@ struct Settings {
 static const char* kDefaultIni =
 "; FirstPersonPlus - VODKA first person (F7) with fixed FOV and bodycam-style motion\r\n"
 "[General]\r\n"
-"; Key to turn the mod on/off\r\n"
-"toggle_key=J\r\n"
+"; The mod on or off: 1 = on, 0 = off (the menu changes it)\r\n"
+"enabled=1\r\n"
 "; Key that opens the in-game menu: a key, or Shift+, Ctrl+ or Alt+ a key (none = no menu)\r\n"
-"menu_key=Shift+J\r\n"
+"menu_key=F1\r\n"
 "\r\n[Camera]\r\n"
 "; First-person FOV, horizontal degrees at 16:9 (like VODKA's setting). It never zooms, aiming or in vehicles.\r\n"
 "; 0 = leave the FOV alone (keeps VODKA's FOV and the game's zoom)\r\n"
@@ -154,10 +154,10 @@ static int ParseKey(const char* k) {
     if ((k[0] == 'F' || k[0] == 'f') && k[1] >= '1' && k[1] <= '9') { int n = atoi(k + 1); if (n >= 1 && n <= 24) return VK_F1 + n - 1; }
     if (!k[1]) { char c = k[0]; if (c >= 'a' && c <= 'z') c -= 32; if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return c; }
     if (!_stricmp(k, "none")) return 0;
-    return 'J';
+    return VK_F1;
 }
 
-// "Shift+J", "Ctrl+F8", "F8"
+// "F1", "Ctrl+K", "Shift+F8"
 static void ParseCombo(const char* k, int& key, int& mods) {
     mods = 0;
     for (;;) {
@@ -178,8 +178,8 @@ static void LoadSettings() {
     auto flt = [&](const char* sec, const char* key, float def, float lo, float hi) {
         char d[32]; snprintf(d, sizeof d, "%g", def); GetPrivateProfileStringA(sec, key, d, b, sizeof b, ini);
         float v = (float)atof(b); return v >= lo ? (v <= hi ? v : hi) : lo; };
-    GetPrivateProfileStringA("General", "toggle_key", "J", b, sizeof b, ini); n.toggleKey = ParseKey(b);
-    GetPrivateProfileStringA("General", "menu_key", "Shift+J", b, sizeof b, ini); ParseCombo(b, n.menuKey, n.menuMods);
+    n.enabled = flt("General", "enabled", 1.f, 0.f, 1.f) != 0.f;
+    GetPrivateProfileStringA("General", "menu_key", "F1", b, sizeof b, ini); ParseCombo(b, n.menuKey, n.menuMods);
     n.fov = flt("Camera", "fov", 125.f, 0.f, 130.f);
     if (n.fov != 0.f && n.fov < 60.f) n.fov = 60.f;
     n.vehicleFov = flt("Camera", "vehicle_fov", 1.f, 0.f, 1.f) != 0.f;
@@ -779,10 +779,10 @@ static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w
 // Drawn with ViceHook's overlay. Every change is used at once and saved to the ini a moment later. Only the
 // menu's own keys are kept from the game, so you can walk and look around while changing things.
 //[menu-core
-enum ItemKind { IT_SECTION, IT_MOD, IT_SWITCH, IT_FOV, IT_PERCENT, IT_NUMBER, IT_RESET };
+enum ItemKind { IT_SECTION, IT_SWITCH, IT_FOV, IT_PERCENT, IT_NUMBER, IT_RESET };
 struct Item { ItemKind kind; const char* label; const char* help; const char* section; const char* key; float* f; bool* b; float lo, hi, step; };
 static Item kItems[] = {
-    {IT_MOD,     "Mod",                    "Turn the whole mod on or off", 0, 0, 0, 0, 0, 0, 0},
+    {IT_SWITCH,  "Mod",                    "Turn the whole mod on or off", "General", "enabled", 0, &S.enabled, 0, 0, 0},
     {IT_SECTION, "Camera", 0, 0, 0, 0, 0, 0, 0, 0},
     {IT_FOV,     "Field of view",          "How wide you see. Below 60: the game's own", "Camera", "fov", &S.fov, 0, 60, 130, 1},
     {IT_SWITCH,  "Same view in vehicles",  "Use this field of view in vehicles too", "Camera", "vehicle_fov", 0, &S.vehicleFov, 0, 0, 0},
@@ -805,7 +805,6 @@ static void MenuChanged(DWORD now) { M.dirty = true; M.changed = now; }
 static void MenuMove(int d) { M.sureReset = false; do M.sel = (M.sel + d + ITEMS) % ITEMS; while (kItems[M.sel].kind == IT_SECTION); }
 static void MenuAdjust(int d, DWORD now) {               // left / right
     Item& it = kItems[M.sel]; M.sureReset = false;
-    if (it.kind == IT_MOD) { g_on.store(d > 0); return; }
     if (it.kind == IT_SWITCH) { if (*it.b != (d > 0)) { *it.b = d > 0; MenuChanged(now); } return; }
     if (!it.f) return;
     float v = *it.f, o = v;
@@ -820,18 +819,16 @@ static void MenuAdjust(int d, DWORD now) {               // left / right
 }
 static void MenuSelect(DWORD now) {                      // enter
     Item& it = kItems[M.sel];
-    if (it.kind == IT_MOD) g_on.store(!g_on.load());
-    else if (it.kind == IT_SWITCH) { *it.b = !*it.b; MenuChanged(now); }
+    if (it.kind == IT_SWITCH) { *it.b = !*it.b; MenuChanged(now); }
     else if (it.kind == IT_RESET) {
         if (!M.sureReset) { M.sureReset = true; return; }
-        Settings d; d.toggleKey = S.toggleKey; d.menuKey = S.menuKey; d.menuMods = S.menuMods;   // the keys stay yours
+        Settings d; d.menuKey = S.menuKey; d.menuMods = S.menuMods;   // the key stays yours
         S = d; M.sureReset = false; MenuChanged(now);
     }
 }
 static void MenuValue(const Item& it, char* o, size_t n) {
     o[0] = 0;
-    if (it.kind == IT_MOD) snprintf(o, n, g_on.load() ? "On" : "Off");
-    else if (it.kind == IT_SWITCH) snprintf(o, n, *it.b ? "On" : "Off");
+    if (it.kind == IT_SWITCH) snprintf(o, n, *it.b ? "On" : "Off");
     else if (it.kind == IT_FOV) { if (*it.f < 1.f) snprintf(o, n, "Game"); else snprintf(o, n, "%.0f\xC2\xB0", *it.f); }
     else if (it.kind == IT_PERCENT) snprintf(o, n, "%.0f%%", *it.f * 100.f);
     else if (it.kind == IT_NUMBER) snprintf(o, n, "%.1f", *it.f);
@@ -855,7 +852,7 @@ static void MenuDraw(float aspect, DWORD now, bool firstPerson) {
         float x = cx ? X + W - m : X + m, y = cy ? Y + H - m : Y + m;
         rect(cx ? x - l : x, cy ? y - t : y, l, t, LINE); rect(cx ? x - t : x, cy ? y - l : y, t, l, LINE);
     }
-    bool on = g_on.load();                                                 // the dot blinks while it is running
+    bool on = S.enabled;                                                   // the dot blinks while it is running
     if (!on || (now / 700) % 2 == 0) disc(X + PAD + 0.017f, Y + 0.0568f, 0.0125f, on ? RED : GREY);
     text("VICam", X + PAD + 0.040f, Y + 0.032f, 0.034f, TEXT, 0);
     text("2.1", X + W - PAD - 0.004f, Y + 0.043f, 0.018f, DIM, 2);
@@ -869,7 +866,7 @@ static void MenuDraw(float aspect, DWORD now, bool firstPerson) {
         uint32_t c = sel ? 0xFFFFFFFF : 0xD5D9DEFF;
         text(it.kind == IT_RESET && M.sureReset ? "Press Enter again to reset" : it.label, X + PAD, ty, FS, c, 0);
         char v[32]; MenuValue(it, v, sizeof v);
-        bool off = (it.kind == IT_SWITCH && !*it.b) || (it.kind == IT_MOD && !on);
+        bool off = it.kind == IT_SWITCH && !*it.b;
         if (v[0]) text(v, X + W - PAD, ty, FS, off ? DIM : c, 2);
         if (it.f) {
             const float bw = 0.110f, bx = X + W - PAD - 0.070f - bw, by = y + ROW * 0.5f, bh = 0.004f;
@@ -939,7 +936,6 @@ static bool MenuTick() {
     for (int i = 0; i < g_pressCount; ++i) {
         int k = g_presses[i];
         if (k == S.menuKey && (g_pressMods[i] & S.menuMods) == S.menuMods && pDrawRect && pDrawText) { MenuOpen(!M.open); held = 0; continue; }
-        if (k == S.toggleKey) { bool on = !g_on.load(); g_on.store(on); if (!M.open) Notify(on ? "VICam on" : "VICam off"); continue; }
         if (!M.open) continue;
         if (act(k)) { held = k; repeatAt = now + 350; }
         else if (k == VK_RETURN || k == PAD_A) MenuSelect(now);
@@ -971,14 +967,11 @@ static void ScriptMain() {
     }
     MenuStart();
     uint64_t iniTime = SettingsTime(); DWORD iniCheck = GetTickCount();
-    bool wasDown = false; int tick = 0; bool fpWarned = false; DWORD lastCheck = GetTickCount();
+    int tick = 0; bool fpWarned = false; DWORD lastCheck = GetTickCount();
     for (;;) {
         if (hooked && S.vignette) { static bool tried = false; if (!tried) { tried = true; InstallVignette(); } }   // also when turned on later
         if (MenuTick()) iniTime = SettingsTime();                    // our own save: nothing to read again
-        bool down = !g_keysHandled && S.toggleKey && GameFocused() && (GetAsyncKeyState(S.toggleKey) & 0x8000);
-        if (down && !wasDown) { bool on = !g_on.load(); g_on.store(on); Notify(on ? "VICam on" : "VICam off"); }
-        wasDown = down;
-
+        g_on.store(S.enabled);
         if (GetTickCount() - iniCheck > 1000) {                      // settings saved while playing: use them now
             iniCheck = GetTickCount();
             uint64_t t = SettingsTime();

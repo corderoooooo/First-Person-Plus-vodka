@@ -7,7 +7,7 @@ A bodycam-style first person (formerly *First Person Plus*). It improves **VODKA
 - **Fixed FOV** (125° by default) at all times: no zoom when aiming, and the same FOV in vehicles.
 - **Smaller reflex and holo sight dots** while aiming: with a wide FOV the game draws them very large. Only the dot is resized; the FOV, the weapon and the sight stay as they are.
 - **Steady view when getting out of a vehicle**: you keep looking the same way instead of being spun round.
-- **In-game menu** (**Shift+J**) to change every setting while you play.
+- **In-game menu** (**F1**) to change every setting while you play.
 - **Bodycam-style motion**: step sway, a camera with weight that trails and slightly overshoots your turns, leaning into sideways movement, dipping when you brake or accelerate, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming and is toned down in vehicles. How soft it feels is adjustable.
 - **Lens vignette in first person**: the game's own dark aiming vignette, kept on while you are in first person. The game draws it itself, so it costs nothing and does not cause stutter.
 
@@ -28,18 +28,18 @@ It does not use a script camera: it edits the game's own camera frame at the sam
    The files keep their original names, so a new version replaces the old one.
 3. Start the game and turn on VODKA's first person with **F7**.
 
-**J** turns the mod on and off, and **Shift+J** opens the menu. Do not reload ViceHook plugins while the game is running: this mod patches live game code. Close and reopen the game to update the mod.
+**F1** opens the menu, where you change every setting and turn the mod on or off. Do not reload ViceHook plugins while the game is running: this mod patches live game code. Close and reopen the game to update the mod.
 
 ## In-game menu
 
-Press **Shift+J**. Changes show at once and are saved to `FirstPersonPlus.ini` by themselves.
+Press **F1**. Changes show at once and are saved to `FirstPersonPlus.ini` by themselves.
 
 | Keyboard | Controller | |
 |---|---|---|
 | Up / Down | D-pad up / down | Choose a setting |
 | Left / Right (hold to go faster) | D-pad left / right | Change it |
 | Enter | A / Cross | Switch on or off, reset |
-| Backspace or Shift+J | B / Circle | Close |
+| Backspace or F1 | B / Circle | Close |
 
 You can still walk, look around and shoot while it is open. Set `menu_key` in the ini to use another key, for example `F8` or `Ctrl+K`.
 
@@ -47,8 +47,8 @@ You can still walk, look around and shoot while it is open. Set `menu_key` in th
 
 | Option | What it does |
 |---|---|
-| `toggle_key` | Turns the mod on and off (default `J`) |
-| `menu_key` | Opens the menu (default `Shift+J`, `none` = no menu) |
+| `enabled` | `1` = mod on, `0` = off. The menu changes it and the mod remembers it |
+| `menu_key` | Opens the menu (default `F1`, `none` = no menu) |
 | `fov` | First-person FOV (horizontal degrees at 16:9). `0` = keep VODKA's FOV and the game's zoom |
 | `vehicle_fov` | `1` = the same fixed FOV in vehicles, `0` = leave vehicles alone |
 | `steady_exit` | `1` = keep looking the same way while getting out of a vehicle, `0` = the game's own behaviour |
@@ -70,7 +70,7 @@ The mod writes what it sees to `FirstPersonPlus.log` next to it.
 
 ### 2.1
 - The project is now called **VICam**.
-- In-game menu to change every setting live (`Shift+J`).
+- In-game menu to change every setting live (`F1`). The **J** key no longer turns the mod on and off.
 - The view no longer spins round when you get out of a vehicle (`steady_exit`).
 - Default FOV raised from 120° to 125°.
 - The motion no longer resets when the game moves the camera to another map sector.
