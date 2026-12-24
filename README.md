@@ -14,12 +14,12 @@ A bodycam-style first person (formerly *First Person Plus*). It improves **VODKA
 
 It does not use a script camera: it edits the game's own camera frame at the same point VODKA uses for its first-person FOV, chaining in front of VODKA's hook. That means no added latency, the weapon wheel keeps working and the game's aim is unchanged (the motion is visual only).
 
+**New here?** Go to [Installation](#installation), then follow the [Tutorial](#tutorial).
+
 ## Known issues
 
 - **The dot of reflex and holo sights is too big.** With a wide FOV the game draws it very large, and the **Sight dot size** setting (`sight_dot_size`) does not change it yet.
 - **The neck is missing.** When you look down you can see into the collar of your clothes, with no neck inside. It may also show while aiming.
-
-**New here?** Go to [Installation](#installation), then follow the [Tutorial](#tutorial).
 
 ## Requirements
 
