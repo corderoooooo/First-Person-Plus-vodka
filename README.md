@@ -1,6 +1,8 @@
-# First Person Plus (VODKA)
+<p align="center"><img src="assets/logo.svg" alt="VICam" width="600"></p>
 
-Improves **VODKA's first person** (F7) through **ViceHook** (Xbox Series 1.0.2.1 build):
+# VICam
+
+A bodycam-style first person (formerly *First Person Plus*). It improves **VODKA's first person** (F7) through **ViceHook** (Xbox Series 1.0.2.1 build):
 
 - **Fixed FOV** (125° by default) at all times: no zoom when aiming, and the same FOV in vehicles.
 - **Smaller reflex and holo sight dots** while aiming: with a wide FOV the game draws them very large. Only the dot is resized; the FOV, the weapon and the sight stay as they are.
@@ -21,6 +23,8 @@ It does not use a script camera: it edits the game's own camera frame at the sam
 2. Copy into VODKA's `mods` folder (next to `ViceHook.dll`):
    - `FirstPersonPlus.asi`
    - `FirstPersonPlus.ini`
+
+   The files keep their original names, so a new version replaces the old one.
 3. Start the game and turn on VODKA's first person with **F7**.
 
 **J** turns the mod on and off. Do not reload ViceHook plugins while the game is running: this mod patches live game code. Close and reopen the game to update the mod.
@@ -49,6 +53,7 @@ The mod writes what it sees to `FirstPersonPlus.log` next to it.
 ## Changelog
 
 ### 2.1
+- The project is now called **VICam**.
 - The view no longer spins round when you get out of a vehicle (`steady_exit`).
 - Default FOV raised from 120° to 125°.
 - The motion no longer resets when the game moves the camera to another map sector.
