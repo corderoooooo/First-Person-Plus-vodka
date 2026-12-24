@@ -1,11 +1,12 @@
-// FirstPersonPlus.asi 2.3 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
+// FirstPersonPlus.asi 2.4.1 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
 //
 // Hooks the same point VODKA uses for its first-person FOV (the hand-off of the final camera frame to the
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
 // frame (no script camera):
 //   - fixed first-person FOV at all times: on foot, aiming and in vehicles
 //   - reflex / holo sight dot size while aiming: the game draws the dot in a pass of its own, and only
-//     that pass is drawn smaller, around the aim point (setting "sight_dot_size")
+//     that pass is drawn smaller, around the aim point (setting "sight_dot_size").
+//     Known issue: the game does not run that pass in this view, so the dot keeps its size
 //   - adjustable smoothing of the motion (setting "smoothing")
 //   - the view stays steady while getting in and out of a vehicle (setting "steady_exit")
 //   - a long gun is lowered straight down instead of being dragged sideways across the picture (setting "keep_gun_forward")
@@ -120,6 +121,7 @@ const uint64_t GET_PED_BONE_COORDS = 0xBF1794B1E83F8039;             // (ped, bo
 const uint64_t GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS = 0x4F1ED7B7E7660CD7;
 // (ped, 0 = right hand): only looks. Never GET_WEAPON_OBJECT_FROM_PED here: it takes the gun out of the hand
 const uint64_t GET_CURRENT_PED_WEAPON_ENTITY_INDEX = 0x650F4A03C4C6F56C;
+const uint64_t GET_FINAL_RENDERED_CAM_COORD = 0x13D4BE90ACAD1FDA;     // where the picture is seen from
 const uint64_t IS_PED_CLIMBING = 0xB74019DCAC1734B0;
 const uint64_t IS_PED_SWIMMING = 0xED6A4B3D621CD89C;
 const uint64_t CAM_SET_GAMEPLAY_WORLD_HEADING = 0x224E1DBA852E7778;  // (radians, 0 = at once, true = not a camera cut)
@@ -134,6 +136,7 @@ struct Settings {
     float smoothing = 1.5f;      // 1 = light, higher = softer (filters slower, less jitter)
     bool  vehicleFov = true;     // the fixed FOV in vehicles too
     bool  gunForward = true;     // turn a lowered long gun back ahead
+    bool  hideShoulder = true;   // no shoulder in the picture while aiming
     bool  steadyExit = true;     // keep the view still while getting out of a vehicle
     float dotSize = 0.4f;        // reflex / holo sight dot while aiming: 1 = the game's size
     bool  vignette = true;
@@ -156,6 +159,8 @@ static const char* kDefaultIni =
 "steady_exit=1\r\n"
 "; Keep a lowered rifle or shotgun pointing ahead, instead of sideways across the picture: 1 = yes, 0 = no\r\n"
 "keep_gun_forward=1\r\n"
+"; Keep the shoulder out of the picture while aiming: 1 = yes, 0 = no\r\n"
+"hide_shoulder=1\r\n"
 "; Size of the reflex / holo sight dot while aiming: 1 = the game's own size, 0.4 = 40% of it (0.1 to 1)\r\n"
 "sight_dot_size=0.4\r\n"
 
@@ -207,6 +212,7 @@ static void LoadSettings() {
     if (n.fov != 0.f && n.fov < 60.f) n.fov = 60.f;
     n.vehicleFov = flt("Camera", "vehicle_fov", 1.f, 0.f, 1.f) != 0.f;
     n.steadyExit = flt("Camera", "steady_exit", 1.f, 0.f, 1.f) != 0.f;
+    n.hideShoulder = flt("Camera", "hide_shoulder", 1.f, 0.f, 1.f) != 0.f;
     n.gunForward = flt("Camera", "keep_gun_forward", 1.f, 0.f, 1.f) != 0.f;
     n.dotSize = flt("Camera", "sight_dot_size", 0.4f, 0.1f, 1.f);
     n.sway = flt("Motion", "sway", 1.f, 0.f, 5.f);  n.shake = flt("Motion", "shake", 1.f, 0.f, 5.f);
@@ -331,7 +337,7 @@ static void Rotate(float* f, float pitch, float yaw, float roll) {
     f[0] = R.x; f[1] = R.y; f[2] = R.z; f[4] = F.x; f[5] = F.y; f[6] = F.z; f[8] = U.x; f[9] = U.y; f[10] = U.z;
 }
 
-static bool g_zoomed = false;                                 // camera thread: the game itself is zoomed far in
+static bool g_zoomed = false;                                 // camera thread: the game shows a view of its own: hands off
 static float g_calm = 0;                                          // camera thread: 1 while getting in or out, less motion then
 static bool g_motionReset = false;                               // camera thread: start the motion afresh
 static void ApplyMotion(float* f, float dt) {
@@ -539,6 +545,101 @@ static bool InstallSightDot() {
     return ok;
 }
 
+// ---------------------------------------------------------------- the game's own zoomed views
+// Some sights fill the screen with a picture of the game's own (title+0x29009a0) and need its zoom; all others keep
+// our fixed FOV. The zoom does not tell them apart (21 against 18 degrees), but only those have that picture: one of
+// the game's screen effects asks for it anew every frame, with an 88-byte record that the renderer's preparation of
+// the frame picks up and clears (the call at title+0x162f808). In first person the game soon lets go of that effect
+// with some guns, while it stays zoomed in and hides the gun. So we keep the record and put it back until the zoom is
+// over. And its pictures stay loaded: the effect's end drops them (the call at title+0x157eed6).
+namespace O {
+const uintptr_t TAKE_CALL = 0x0162f808, TAKE = 0x00435d50, DROP_CALL = 0x0157eed6, DROP = 0x0290f140;
+const int SIZE = 0x58;
+}
+#define GAMECALL __attribute__((ms_abi))
+typedef void (GAMECALL *fn_overlayRecord)(void*);
+static fn_overlayRecord g_takeNext = nullptr, g_dropNext = nullptr;
+static bool g_overlayHook = false;
+static std::atomic<bool>  g_holding{false};                      // camera: this frame is the game's own zoomed view
+static std::atomic<int>   g_untouched{0};                        // camera: frames in a row with the game's own FOV
+static std::atomic<uint64_t> g_gunId{0};                         // script: the gun in the hand
+static std::atomic<DWORD> g_wantMs{0}, g_firstMs{0};             // when the game last asked by itself; when it was last in first person
+static std::atomic_flag g_recordLock = ATOMIC_FLAG_INIT; alignas(16) static uint8_t g_record[O::SIZE];
+struct RecordGuard { RecordGuard() { while (g_recordLock.test_and_set(std::memory_order_acquire)) __builtin_ia32_pause(); } ~RecordGuard() { g_recordLock.clear(std::memory_order_release); } };
+
+//[overlay-core
+// When the picture stays. LENS: the zoom the game wants now. ASKED: the game asked for the picture just now.
+struct OverlayHold {
+    bool on = false; float limit = 0; uint64_t gun = 0, last = 0; int same = 0;   // the zoom it begins at, and the gun it belongs to
+    bool step(float lens, bool asked, bool aiming, uint64_t gunNow) {
+        same = gunNow == last ? same + 1 : 0; last = gunNow;       // just changed guns: the asking may be for the one before
+        if (asked && same >= 10 && lens > 0.5f && lens < 45.f && aiming) {
+            if (gun != gunNow) { gun = gunNow; limit = 0; }
+            if (lens > limit) limit = lens;
+        }
+        on = aiming && gun == gunNow && limit > 0.f && lens > 0.5f && lens <= limit + 0.6f;
+        return on;
+    }
+};
+//]overlay-core
+
+// The frame's preparation takes the record (the lowest bit of its first byte: there is a picture)
+static void GAMECALL OnOverlayTake(uint8_t* record) {
+    g_takeNext(record);
+    const DWORD now = GetTickCount(); const bool asked = record[0] & 1;
+    if (now - g_firstMs.load(std::memory_order_relaxed) > 200) return;           // not in first person: all the game's
+    if (asked) { RecordGuard guard; memcpy(g_record, record, O::SIZE); g_wantMs.store(now ? now : 1, std::memory_order_relaxed); }
+    // The picture goes with the zoom: not over a frame that has our FOV
+    if (!g_holding.load(std::memory_order_relaxed) || g_untouched.load(std::memory_order_relaxed) < 2) { if (asked) record[0] = 0; }
+    else if (!asked) { RecordGuard guard; memcpy(record, g_record, O::SIZE); }
+}
+static void GAMECALL OnOverlayDrop(uint8_t* record) {
+    {
+        RecordGuard guard; bool same = g_record[0] & 1;                          // five pictures, each named in the first half of 16 bytes
+        for (int i = 8; i < O::SIZE; i += 16) same = same && memcmp(record + i, g_record + i, 8) == 0;
+        if (same) return;                                                        // the ones we may still need
+    }
+    g_dropNext(record);
+}
+// Camera thread, every frame: whether this one is the game's own zoomed view
+static bool OverlayFrame(float lens, bool first) {
+    static OverlayHold hold; static DWORD aimedAt = 0; static bool was = false;
+    const DWORD now = GetTickCount(), want = g_wantMs.load(std::memory_order_relaxed);
+    if (first) g_firstMs.store(now, std::memory_order_relaxed);
+    if (g_aiming.load(std::memory_order_relaxed)) aimedAt = now;
+    const bool on = first && std::isfinite(lens) && hold.step(lens, want && now - want < 100, aimedAt && now - aimedAt < 150, g_gunId.load(std::memory_order_relaxed));
+    g_holding.store(on, std::memory_order_relaxed);
+    if (on != was) { static int said = 0; if (said++ < 60) Log(on ? "zoomed view: the game's own, at %.1f degrees" : "zoomed view: over, the game is at %.1f degrees", lens); was = on; }
+    return on;
+}
+// Points a 5-byte call at fn, in one step: other threads may be running it
+static bool PatchCall(uintptr_t at, uintptr_t expected, void* fn) {
+    extern void* AllocNear(uintptr_t);
+    uint8_t* site = (uint8_t*)(g_base + at); int32_t rel; memcpy(&rel, site + 1, 4);
+    if (site[0] != 0xE8 || (uintptr_t)(site + 5) + rel != g_base + expected) { Log("zoomed views: unexpected code at title+%llx, left alone", (unsigned long long)at); return false; }
+    uintptr_t q = (uintptr_t)site & ~(uintptr_t)15; if ((uintptr_t)site + 5 > q + 16) { Log("zoomed views: title+%llx cannot be changed safely", (unsigned long long)at); return false; }
+    uint8_t* stub = (uint8_t*)AllocNear((uintptr_t)site); if (!stub) { Log("zoomed views: no memory near the game"); return false; }
+    uint64_t to = (uint64_t)fn; const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    memcpy(stub, jmp, 6); memcpy(stub + 6, &to, 8); FlushInstructionCache(GetCurrentProcess(), stub, 14);
+    intptr_t nrel = (intptr_t)stub - (intptr_t)(site + 5); if (nrel < INT32_MIN || nrel > INT32_MAX) { Log("zoomed views: hook ended up too far away"); return false; }
+    DWORD old; if (!VirtualProtect((void*)q, 16, PAGE_EXECUTE_READWRITE, &old)) { Log("zoomed views: VirtualProtect failed"); return false; }
+    alignas(16) uint8_t cur[16], want[16]; memcpy(cur, (void*)q, 16); memcpy(want, cur, 16);
+    int32_t r32 = (int32_t)nrel; memcpy(want + ((uintptr_t)site - q) + 1, &r32, 4);
+    uint64_t lo, hi, a, d; memcpy(&lo, want, 8); memcpy(&hi, want + 8, 8); memcpy(&a, cur, 8); memcpy(&d, cur + 8, 8); bool ok;
+    __asm__ __volatile__("lock cmpxchg16b %1" : "=@ccz"(ok), "+m"(*(volatile unsigned __int128*)q), "+a"(a), "+d"(d) : "b"(lo), "c"(hi) : "memory");
+    VirtualProtect((void*)q, 16, old, &old); FlushInstructionCache(GetCurrentProcess(), (void*)q, 16);
+    if (!ok) Log("zoomed views: the call changed while hooking, left alone");
+    return ok;
+}
+static bool InstallOverlay() {
+    static const uint8_t take[] = {0xc5, 0xfc, 0x10, 0x05}, drop[] = {0x56, 0x57, 0x48, 0x83, 0xec, 0x78};
+    if (memcmp((void*)(g_base + O::TAKE), take, 4) != 0 || memcmp((void*)(g_base + O::DROP), drop, 6) != 0) { Log("zoomed views: unexpected code, left alone"); return false; }
+    g_takeNext = (fn_overlayRecord)(g_base + O::TAKE); g_dropNext = (fn_overlayRecord)(g_base + O::DROP);
+    g_overlayHook = PatchCall(O::TAKE_CALL, O::TAKE, (void*)&OnOverlayTake);
+    if (g_overlayHook && PatchCall(O::DROP_CALL, O::DROP, (void*)&OnOverlayDrop)) Log("zoomed views: hooks installed");
+    return g_overlayHook;
+}
+
 // ---------------------------------------------------------------- vignette (the game's own aiming vignette)
 // title+0x496970 applies the exposure spot meter's SPOTMETER_aiming modifier (a dark vignette) when
 // `cmp byte [rip+X], 1` at title+0x496aaf says the camera is aiming (see VODKA's AimVignette hook,
@@ -634,6 +735,7 @@ static void PitchBy(float* f, float a) {                         // up and down,
 static ExitHold g_exit;                                          // camera thread only
 static std::atomic<int>   g_move{MOVE_NONE};                     // script: the player is getting in or out
 static std::atomic<float> g_viewHeading{0};                      // camera: which way the player looks, before our motion
+static std::atomic<float> g_viewPitch{0}, g_halfUp{0.77f};       // the same up and down, and half the picture's height as an angle
 static std::atomic<float> g_vehHeading{0};                       // script: which way that vehicle points
 static std::atomic<bool>  g_exitActive{false};                   // camera: the view is being steadied
 static std::atomic<float> g_exitHeading{0}, g_exitOff{0}, g_exitWorst{0};
@@ -668,7 +770,9 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
     }
     if (fp) { lastFp = msNow; g_fpMs.store(msNow, std::memory_order_relaxed); }
     if (g_vigOurs) *g_vigOurs = (fp && on && S.vignette) ? 1 : *g_vigGame;   // first person: the game's vignette stays on
-    if (!on || !fp) return;
+    const float wanted = *lens;                                  // the game's own zoom
+    const bool overlay = g_overlayHook && OverlayFrame(wanted, on && (fp || ViewMode() == 2) && !g_inVeh.load(std::memory_order_relaxed));
+    if (!on || !fp) { g_untouched.fetch_add(1, std::memory_order_relaxed); return; }
 
     static LARGE_INTEGER fq, last; LARGE_INTEGER now; QueryPerformanceCounter(&now);
     if (!fq.QuadPart) { QueryPerformanceFrequency(&fq); last = now; }
@@ -699,8 +803,11 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
 
     // Fixed FOV: exactly the same angle in every first-person frame, aiming, on foot or in a vehicle. The
     // frame's FOV is written whatever the game (or another hook) put there, so aiming can never differ.
-    // Except where the game itself zooms far in (18 degrees and less; ordinary aiming stays above 40).
-    g_zoomed = std::isfinite(*lens) && *lens > 0.5f && *lens < 30.f;
+    // Except while the game fills the screen with a picture of its own: that one needs the game's zoom.
+    const bool zoomed = g_overlayHook ? overlay : std::isfinite(*lens) && *lens > 0.5f && *lens < 20.f;
+    g_zoomed = zoomed;
+    if (g_zoomed || S.fov <= 0.f) { if (!repeat) g_untouched.fetch_add(1, std::memory_order_relaxed); } else g_untouched.store(0, std::memory_order_relaxed);
+    if (g_zoomed) *lens = nextafterf(*lens, 0.f);                // (VODKA widens an angle it knows; a hair less and it is ours)
     if (!g_zoomed && S.fov > 0.f && std::isfinite(*lens) && *lens >= 1.f && *lens <= 130.f) {
         float v = 2.f * atanf(tanf(S.fov * 0.5f * D2R) * (9.f / 16.f)) / D2R;
         if (v >= 1.f && v <= 130.f) *lens = v;
@@ -724,7 +831,7 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
             g_exitActive.store(g_exit.mode != MOVE_NONE); if (g_exit.mode) g_exitFrame.store(ms);
             if (g_exit.off != 0.f) TurnWorld(frame, g_exit.off);
             if (g_exit.offP != 0.f) PitchBy(frame, g_exit.offP);
-            g_calm = g_exit.calm; g_viewHeading.store(Heading(frame));
+            g_calm = g_exit.calm; g_viewHeading.store(Heading(frame)); g_viewPitch.store(asinf(clampf(frame[6], -1.f, 1.f))); g_halfUp.store(clampf(*lens, 1.f, 130.f) * 0.5f * D2R);
             // The game also marks its own switch between the on-foot and vehicle cameras as a cut. The picture we show
             // runs on smoothly, so that is only true if the camera also moved: then the mark stays.
             {
@@ -985,6 +1092,58 @@ struct PoseHold {
         return true;
     }
 };
+// The left shoulder while aiming. With a wide view it fills the lower left of the picture, so it is moved down until it
+// is below the edge, and the arm is bent anew: the hand stays exactly where the game has it, on the gun.
+struct ShoulderTuck {
+    int cl = -1, ul = -1, fl = -1, hl = -1;                      // collarbone, upper arm, forearm, hand; -1: not on this character
+    bool on = false, eyeKnown = false; V3 eye{0, 0, 0};          // EYE: from the right collarbone, in the character's axes
+    float w = 0, most = 0, reach = 0;                            // how far in, and for the log how far down and the arm's stretch
+    bool haveR = false, have = false; V3 rightAt{0, 0, 0}, pU{0, 0, 0}, pF{0, 0, 0}, pH{0, 0, 0}; Quat qF{0, 0, 0, 1};      // from the pass before
+    Quat Qc{0, 0, 0, 1}, Qu{0, 0, 0, 1}, Qf{0, 0, 0, 1}, Nu{0, 0, 0, 1}, Nf{0, 0, 0, 1}; V3 Pc{0, 0, 0}, Pu{0, 0, 0}, Pf{0, 0, 0}, Mc{0, 0, 0}, Mu{0, 0, 0}, Mf{0, 0, 0};   // the game's, and ours
+    float k = 1; bool now = false;
+    static Quat between(V3 a, V3 b) {                            // the shortest turn from one direction to another
+        a = norm(a); b = norm(b); float c = dot(a, b); if (c < -0.999f) return {0, 0, 0, 1};
+        V3 x = cross(a, b); return qnorm({x.x, x.y, x.z, 1.f + c});
+    }
+    void frame(float dt) { bool go = on && eyeKnown && haveR && cl >= 0; w = clampf(w + (go ? dt : -dt) / 0.16f, 0.f, 1.f); }
+    // One bone, parents first. PQ, PP: its parent in the character's axes (collarbones only). VIEW, PITCH: where the player looks, in the same axes
+    bool bone(int i, Quat& q, V3& p, const Quat& pq, V3 pp, float view, float pitch, float halfUp) {
+        if (i == cl) {
+            Qc = qnorm(qmul(pq, q)); Pc = pp + qrot(pq, p); Mc = Pc; now = w > 0.f && have && haveR;
+            if (!now) return false;
+            const float cp = cosf(pitch), sp = sinf(pitch); V3 F{-sinf(view) * cp, cosf(view) * cp, sp}, D{-sinf(view) * sp, cosf(view) * sp, -cp};
+            V3 rel = Pc + qrot(Qc, pU) - (rightAt + eye); float ahead = dot(rel, F), down = dot(rel, D);
+            float need = tanf(halfUp) * fmaxf(ahead, 0.f) + 0.17f;                   // the shoulder itself is some 12 cm thick
+            most = clampf(need - down, 0.f, 0.32f); float s = w * w * (3.f - 2.f * w);
+            Mc = Pc + D * (most * s); p = p + qrot(qinv(pq), Mc - Pc); return true;
+        }
+        if (i == ul) {
+            pU = p; Qu = qnorm(qmul(Qc, q)); Pu = Pc + qrot(Qc, p); Mu = Mc + qrot(Qc, p); Nu = Qu; k = 1;
+            if (!now) return false;
+            V3 E = Pu + qrot(Qu, pF), H = E + qrot(qmul(Qu, qF), pH), L = H - Mu; float a = len(pF), b = len(pH), c = len(L);
+            if (!(a > 0.05f && b > 0.05f && c > 0.05f)) { now = false; Mc = Pc; Mu = Pu; return false; }
+            k = clampf(c / ((a + b) * 0.985f), 1.f, 1.3f); reach = k; a *= k; b *= k;
+            V3 u = L * (1.f / c), side = E - Pu - norm(H - Pu) * dot(E - Pu, norm(H - Pu)); side = side - u * dot(side, u);
+            float x = (a * a - b * b + c * c) / (2.f * c), h = sqrtf(fmaxf(a * a - x * x, 0.f));
+            V3 N = u * x + (len(side) > 1e-4f ? norm(side) * h : V3{0, 0, 0});
+            Nu = qnorm(qmul(between(qrot(Qu, pF), N), Qu)); q = qnorm(qmul(qinv(Qc), Nu)); return true;
+        }
+        if (i == fl) {
+            const Quat lq = q; const V3 lp = p; Qf = qnorm(qmul(Qu, lq)); Pf = Pu + qrot(Qu, lp); Nf = Qf; Mf = Pf;
+            if (now) {
+                p = lp * k; Mf = Mu + qrot(Nu, p);
+                V3 H = Pf + qrot(Qf, pH); Nf = qnorm(qmul(between(qrot(Qf, pH), H - Mf), Qf)); q = qnorm(qmul(qinv(Nu), Nf));
+            }
+            qF = lq; pF = lp; return now;
+        }
+        if (i == hl) {
+            const V3 lp = p; const Quat Qh = qnorm(qmul(Qf, q)); const bool had = now;
+            if (had) { p = qrot(qinv(Nf), Pf + qrot(Qf, lp) - Mf); q = qnorm(qmul(qinv(Nf), Qh)); }
+            pH = lp; have = true; return had;
+        }
+        return false;
+    }
+};
 //]arms-core
 namespace B {                                                    // bone tags: (ElfHash of the name % 0xFE8F) + 0x170
 const int CLAVICLE_L = 0x7612, CLAVICLE_R = 0xD612, CHEST = 0x384D /* SKEL_SPINE3 */, HAND_L = 0x872E, HAND_R = 0x590E;
@@ -999,7 +1158,6 @@ struct Code { uintptr_t at; uint8_t b[14]; int n; } const CODE[] = {
     {PARENT, {0x4c, 0x8b, 0x41, 0x18, 0x8b, 0x81, 0xd0, 0x01, 0, 0}, 10}, {SKELETON, {0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce}, 8},
     {ENTITY_REF, {0x56, 0x48, 0x83, 0xec, 0x20, 0xe8}, 6}};
 }
-#define GAMECALL __attribute__((ms_abi))
 typedef BOOL (*fn_boneRotationSet)(Ent, int, float, float, float);
 typedef void (*fn_boneClear)(Ent, int);
 static fn_boneRotationSet pBoneRotationSet;
@@ -1008,7 +1166,7 @@ typedef void* (GAMECALL *fn_entityRef)(const Ent*);
 typedef uint8_t* (GAMECALL *fn_skeleton)(void*);
 typedef int (GAMECALL *fn_parent)(void*, int);
 static fn_entityRef g_entityRef; static fn_skeleton g_skeletonOf; static fn_parent g_parentOf;
-static PoseHold g_pose; static std::atomic_flag g_poseLock = ATOMIC_FLAG_INIT; static std::atomic<uint64_t>* g_poseSkel = nullptr;
+static PoseHold g_pose; static ShoulderTuck g_tuck; static std::atomic_flag g_poseLock = ATOMIC_FLAG_INIT; static std::atomic<uint64_t>* g_poseSkel = nullptr;
 static std::atomic<int> g_posePasses{0}; static uint64_t g_poseIs = 0;   // the player's skeleton; the hook gets it only while a gun is out
 struct PoseGuard { PoseGuard() { while (g_poseLock.test_and_set(std::memory_order_acquire)) __builtin_ia32_pause(); } ~PoseGuard() { g_poseLock.clear(std::memory_order_release); } };
 
@@ -1016,9 +1174,9 @@ struct PoseGuard { PoseGuard() { while (g_poseLock.test_and_set(std::memory_orde
 static void GAMECALL OnBone(float* out, uint8_t* skel, int i) {
     if (i < 0 || i >= PoseHold::MAX) return;
     PoseGuard guard;
-    PoseHold& g = g_pose;
+    PoseHold& g = g_pose; ShoulderTuck& tuck = g_tuck; static double passAt = 0;
     if (i >= g.bones || !g.in[i]) return;
-    Quat parentEnt{0, 0, 0, 1};
+    Quat parentEnt{0, 0, 0, 1}; V3 parentAt{0, 0, 0};
     if (i == g.base[0] || i == g.base[1]) {
         const uint8_t* buf = *(uint8_t**)skel; const int n = *(int*)(skel + 0x1d8);
         if (!buf || n <= 0 || n > 8192) return;
@@ -1026,17 +1184,24 @@ static void GAMECALL OnBone(float* out, uint8_t* skel, int i) {
         const int m = ((const int16_t*)(buf + (size_t)n * 96 + 0x30))[g.parent[i]];
         if (m < 0 || m >= n) return;
         Quat pq; memcpy(&pq, buf + (size_t)n * 48 + 0x30 + (size_t)m * 48, 16);
+        V3 pp, rp; memcpy(&pp, buf + (size_t)n * 48 + 0x40 + (size_t)m * 48, 12); memcpy(&rp, buf + (size_t)n * 48 + 0x10, 12); parentAt = qrot(qinv(root), pp - rp);
         if (i == g.first) {
             static LARGE_INTEGER fq; LARGE_INTEGER now; if (!fq.QuadPart) QueryPerformanceFrequency(&fq);
             QueryPerformanceCounter(&now);
-            g.frame(root, g_viewHeading.load(), (double)now.QuadPart / (double)fq.QuadPart);
+            const double at = (double)now.QuadPart / (double)fq.QuadPart;
+            g.frame(root, g_viewHeading.load(), at);
+            const float dt = passAt > 0 && at - passAt < 0.25 ? (float)(at - passAt) : 0.f; if (passAt > 0 && at - passAt >= 0.25) { tuck.w = 0; tuck.have = tuck.haveR = false; }
+            passAt = at; tuck.frame(dt);
             g_posePasses.fetch_add(1, std::memory_order_relaxed);
         }
         parentEnt = qnorm(qmul(qinv(root), pq));
     }
     if (!g.seen) return;                                                         // the first collarbone starts it
     Quat q; V3 p; memcpy(&q, out, 16); memcpy(&p, out + 4, 12);
-    if (g.bone(i, q, p, parentEnt)) { memcpy(out, &q, 16); memcpy(out + 4, &p, 12); }
+    bool ours = g.bone(i, q, p, parentEnt);
+    if (i == g.base[1]) { tuck.rightAt = parentAt + qrot(parentEnt, p); tuck.haveR = true; }
+    if (i == tuck.cl || i == tuck.ul || i == tuck.fl || i == tuck.hl) ours |= tuck.bone(i, q, p, parentEnt, parentAt, g.off, g_viewPitch.load(), g_halfUp.load());
+    if (ours) { memcpy(out, &q, 16); memcpy(out + 4, &p, 12); }
 }
 
 static bool InstallPose(Ent ped) {
@@ -1101,9 +1266,11 @@ static bool PoseSkeleton(Ent ped) {
         in[i] = i == cl || i == cr || (par[i] >= 0 && par[i] < i && in[par[i]]); kept += in[i];
     }
     if (!order || par[cl] < 0 || par[cr] < 0 || in[par[cl]] || in[par[cr]] || !in[hand] || !in[left]) { Log("gun forward: this character's bones are arranged differently, left off (order %d, hands %d %d)", order, in[left], in[hand]); return false; }
-    { PoseGuard guard; static PoseHold fresh; g_pose = fresh; g_pose.bones = n; g_pose.base[0] = cl; g_pose.base[1] = cr; g_pose.first = cl < cr ? cl : cr; g_pose.hand = hand; memcpy(g_pose.parent, par, sizeof par); memcpy(g_pose.in, in, sizeof in); memset(g_pose.chain, 0, sizeof g_pose.chain); for (int i = hand; i >= 0 && in[i]; i = par[i]) g_pose.chain[i] = 1; }
+    { PoseGuard guard; static PoseHold fresh; g_pose = fresh; g_pose.bones = n; g_pose.base[0] = cl; g_pose.base[1] = cr; g_pose.first = cl < cr ? cl : cr; g_pose.hand = hand; memcpy(g_pose.parent, par, sizeof par); memcpy(g_pose.in, in, sizeof in); memset(g_pose.chain, 0, sizeof g_pose.chain); for (int i = hand; i >= 0 && in[i]; i = par[i]) g_pose.chain[i] = 1;
+      g_tuck = ShoulderTuck(); int f = par[left], u = f >= 0 ? par[f] : -1; if (u >= 0 && par[u] == cl) { g_tuck.cl = cl; g_tuck.ul = u; g_tuck.fl = f; g_tuck.hl = left; } }
     g_poseIs = (uint64_t)skel;
     Log("gun forward: %d of %d bones, collarbones %d and %d", kept, count, cl, cr);
+    if (g_tuck.cl < 0) Log("shoulder: this character's left arm is built differently, left alone (hand %d, then %d, %d)", left, par[left], par[left] >= 0 ? par[par[left]] : -1);
     return good = true;
 }
 
@@ -1125,7 +1292,7 @@ static void ArmsTick(Ent ped, bool exists) {
     static int hooked = 0; static int axis = 0, votes[4] = {0, 0, 0, 0}, saidHolds = 0, lines = 0, tick = 0, looks = 0, twoVotes = 0; static unsigned stateWas = 99999;
     static uint64_t gunIs = 0; static bool two = false, twoKnown = false, known = false, out = false; static V3 inHand{1, 0, 0}; static DWORD aimedAt = 0;
     if (hooked < 0) return;
-    bool fp = exists && S.gunForward && g_on.load() && GetTickCount() - g_fpMs.load() < 200;
+    bool fp = exists && (S.gunForward || S.hideShoulder) && g_on.load() && GetTickCount() - g_fpMs.load() < 200;
     if (!hooked) { if (!fp || !g_base) return; hooked = InstallPose(ped) ? 1 : -1; if (hooked < 0) return; }
     auto off = [&]() { if (out) { g_poseSkel->store(0); out = false; } };                   // the pose pass goes on without us
     if (!fp || g_inVeh.load()) { off(); return; }
@@ -1133,10 +1300,11 @@ static void ArmsTick(Ent ped, bool exists) {
     Ent gun = callE(N::GET_CURRENT_PED_WEAPON_ENTITY_INDEX, ped, 0); ++tick;
     if (!gun.a) {                                                                        // put away: let the arms ease back first
         gunIs = 0; bool easing = false;
-        if (out) { PoseGuard guard; g_pose.want = g_pose.aiming = false; easing = g_pose.w > 0.f; }
+        if (out) { PoseGuard guard; g_pose.want = g_pose.aiming = false; g_tuck.on = false; easing = g_pose.w > 0.f || g_tuck.w > 0.f; }
         if (!easing) off();
         return;
     }
+    g_gunId.store(gun.a, std::memory_order_relaxed);
     if (gun.a != gunIs) { gunIs = gun.a; two = twoKnown = known = false; looks = twoVotes = 0; }
     bool aim = callB(N::IS_PLAYER_FREE_AIMING, 0) || callB(N::IS_AIM_CAM_ACTIVE);
     float w, asideNow; int mode, holds; bool haveRest;
@@ -1165,9 +1333,22 @@ static void ArmsTick(Ent ped, bool exists) {
     bool busy = g_move.load() != MOVE_NONE || g_ragdoll.load();
     if (!aim && !busy && two && (mode != PoseHold::IDLE || ms - aimedAt < 700))          // only matters on the way down
         busy = callB(N::IS_PED_RELOADING, ped) || callB(N::IS_PED_CLIMBING, ped) || callB(N::IS_PED_SWIMMING, ped);
-    bool want = two && known && !busy; float heading = callF(N::GET_ENTITY_HEADING, ped), live, heldFor; bool settled, toRest;
+    bool want = S.gunForward && two && known && !busy; float heading = callF(N::GET_ENTITY_HEADING, ped), live, heldFor; bool settled, toRest;
+    // Where the eye is, from the right collarbone: when starting to aim, then now and then
+    static int eyeTick = 0; static bool eyeOk = false; V3 eye{0, 0, 0}; bool look = false; static int tuckLines = 0;
+    if (S.hideShoulder && aim && (!eyeOk || ++eyeTick % 12 == 0)) {
+        V3 cam{0, 0, 0}; if (uint64_t* r = call(N::GET_FINAL_RENDERED_CAM_COORD)) memcpy(&cam, r, 12);
+        eye = qrot(qup(-heading), cam - PedPoint(ped, B::CLAVICLE_R, {0, 0, 0})); float d = len(eye); look = d > 0.02f && d < 0.7f;
+        if (look && !eyeOk) Log("shoulder: the eye is %.2f right, %.2f ahead, %.2f up from the right collarbone", eye.x, eye.y, eye.z);
+        else if (!look) { static bool said = false; if (!said) { said = true; Log("shoulder: the eye is too far away (%.2f %.2f %.2f), left alone", eye.x, eye.y, eye.z); } }
+        eyeOk = eyeOk || look;
+    }
     {
-        PoseGuard guard; PoseHold& g = g_pose;
+        PoseGuard guard; PoseHold& g = g_pose; ShoulderTuck& k = g_tuck;
+        // (the aiming signal drops out for a moment again and again)
+        k.on = S.hideShoulder && aimedAt && ms - aimedAt < 150 && !g_ragdoll.load() && g_move.load() == MOVE_NONE;
+        if (look) { k.eye = k.eyeKnown ? k.eye + (eye - k.eye) * 0.3f : eye; k.eyeKnown = true; } else if (!k.eyeKnown) eyeOk = false;
+        if (k.w >= 1.f && k.now && tuckLines < 12 && tick % 60 == 0) { ++tuckLines; Log("shoulder: moved %.2f down, the arm %.0f%% of its length", k.most, k.reach * 100.f); }
         g.want = want; g.aiming = aim; g.gun = gun.a; g.barrel = inHand; g.barrelKnown = known; g.heading = heading;
         live = g.worstLive; heldFor = g.heldFor; settled = g.settled; toRest = g.toRest;
     }
@@ -1193,6 +1374,7 @@ static Item kItems[] = {
     {IT_SWITCH,  "Same view in vehicles",  "Use this field of view in vehicles too", "Camera", "vehicle_fov", 0, &S.vehicleFov, 0, 0, 0},
     {IT_SWITCH,  "Steady in and out",      "Don't spin round entering or leaving a car", "Camera", "steady_exit", 0, &S.steadyExit, 0, 0, 0},
     {IT_SWITCH,  "Gun stays forward",      "Lower rifles without the sideways swing", "Camera", "keep_gun_forward", 0, &S.gunForward, 0, 0, 0},
+    {IT_SWITCH,  "Hide shoulder",          "No shoulder in the picture while aiming", "Camera", "hide_shoulder", 0, &S.hideShoulder, 0, 0, 0},
     {IT_PERCENT, "Sight dot size",         "Reflex and holo dot. 100%: the game's size", "Camera", "sight_dot_size", &S.dotSize, 0, 0.1f, 1, 0.05f},
     {IT_SECTION, "Motion", 0, 0, 0, 0, 0, 0, 0, 0},
     {IT_PERCENT, "Step sway",              "Head movement from steps and breathing", "Motion", "sway", &S.sway, 0, 0, 3, 0.1f},
@@ -1261,7 +1443,7 @@ static void MenuDraw(float aspect, DWORD now, bool firstPerson) {
     bool on = S.enabled;                                                   // the dot blinks while it is running
     if (!on || (now / 700) % 2 == 0) disc(X + PAD + 0.017f, Y + 0.0568f, 0.0125f, on ? RED : GREY);
     text("VICam", X + PAD + 0.040f, Y + 0.032f, 0.034f, TEXT, 0);
-    text("2.3", X + W - PAD - 0.004f, Y + 0.043f, 0.018f, DIM, 2);
+    text("2.4.1", X + W - PAD - 0.004f, Y + 0.043f, 0.018f, DIM, 2);
     float y = Y + HEAD;
     for (int i = 0; i < ITEMS; ++i) {
         const Item& it = kItems[i];
@@ -1365,12 +1547,12 @@ static double Now() { static LARGE_INTEGER fq; if (!fq.QuadPart) QueryPerformanc
 static void ScriptMain() {
     if (HANDLE th = CreateThread(nullptr, 0, LogThread, nullptr, 0, nullptr)) { CloseHandle(th); g_logThread = true; }
     LoadSettings();
-    Log("VICam 2.3 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
+    Log("VICam 2.4.1 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
         if (!g_base) Log("ViceHook did not return the game base");
-        else { hooked = InstallHook(); if (hooked) InstallSightDot(); }
+        else { hooked = InstallHook(); if (hooked) { InstallSightDot(); InstallOverlay(); } }
         if (!hooked) Notify("VICam: could not hook the camera (see FirstPersonPlus.log)");
     }
     MenuStart();
