@@ -5,14 +5,19 @@
 A bodycam-style first person (formerly *First Person Plus*). It improves **VODKA's first person** (F7) through **ViceHook** (Xbox Series 1.0.2.1 build):
 
 - **Fixed FOV** (125° by default) at all times: no zoom when aiming, and the same FOV in vehicles.
-- **Smaller reflex and holo sight dots** while aiming: with a wide FOV the game draws them very large. Only the dot is resized; the FOV, the weapon and the sight stay as they are.
 - **Steady view in and out of vehicles**: getting in is one smooth turn to the front, and getting out keeps you looking the same way, instead of the camera spinning round.
 - **The gun stays forward**: when you stop aiming, a rifle or shotgun keeps pointing ahead instead of swinging sideways across the picture.
+- **No shoulder in the way**: the left shoulder stays below the picture while you aim.
 - **In-game menu** (**U**) to change every setting while you play.
 - **Bodycam-style motion**: step sway, a camera with weight that trails and slightly overshoots your turns, leaning into sideways movement, dipping when you brake or accelerate, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming and is toned down in vehicles. How soft it feels is adjustable.
 - **Lens vignette in first person**: the game's own dark aiming vignette, kept on while you are in first person. The game draws it itself, so it costs nothing and does not cause stutter.
 
 It does not use a script camera: it edits the game's own camera frame at the same point VODKA uses for its first-person FOV, chaining in front of VODKA's hook. That means no added latency, the weapon wheel keeps working and the game's aim is unchanged (the motion is visual only).
+
+## Known issues
+
+- **The dot of reflex and holo sights is too big.** With a wide FOV the game draws it very large, and the **Sight dot size** setting (`sight_dot_size`) does not change it yet.
+- **The neck is missing.** When you look down you can see into the collar of your clothes, with no neck inside. It may also show while aiming.
 
 **New here?** Go to [Installation](#installation), then follow the [Tutorial](#tutorial).
 
@@ -76,11 +81,7 @@ Not sure where to start? Try one of these and adjust from there:
 | Normal (the defaults) | 100% | 100% | 100% | 100% | 1.5 |
 | Strong bodycam | 200% | 200% | 100% | 200% | 1.5 |
 
-### 5. Adjust your sights
-
-Aim with a reflex or holo sight and change **Sight dot size** until the dot is comfortable. 100% is the game's own size.
-
-### 6. Turn it off, or start again
+### 5. Turn it off, or start again
 
 - **Mod** (first line) turns everything off or on. It is remembered the next time you play.
 - **Reset to defaults** (last line): press Enter twice.
@@ -93,6 +94,7 @@ Aim with a reflex or holo sight and change **Sight dot size** until the dot is c
 | The menu opens but nothing changes | Press **F7** to go into first person, and check that **Mod** is on |
 | The vignette doesn't show | Turn on VODKA's **Aim & Speed Vignette** (F10 → Picture) |
 | The arrow keys also move another mod's menu | Close the other menu first |
+| **Sight dot size** does nothing | That is a [known issue](#known-issues) |
 | Anything else | Open an [issue](../../issues) and attach `FirstPersonPlus.log` from the `mods` folder |
 
 ## Settings (`FirstPersonPlus.ini`)
@@ -107,7 +109,8 @@ The menu changes all of these except `menu_key`. You can also edit the file by h
 | `vehicle_fov` | `1` = the same fixed FOV in vehicles, `0` = leave vehicles alone |
 | `steady_exit` | `1` = steady view while getting in and out of vehicles, `0` = the game's own behaviour |
 | `keep_gun_forward` | `1` = a rifle or shotgun is lowered straight down when you stop aiming, `0` = the game's own move |
-| `sight_dot_size` | Size of the reflex / holo dot while aiming: `1` = the game's own size, `0.4` = 40% of it (0.1 to 1, default 0.4) |
+| `hide_shoulder` | `1` = the left shoulder stays below the picture while aiming, `0` = the game's own pose |
+| `sight_dot_size` | Meant to resize the reflex / holo dot. It has no effect yet, see [Known issues](#known-issues) |
 | `sway` | Step sway and breathing |
 | `shake` | Hand shake |
 | `lag` | Inertia and tilt when turning |
@@ -122,6 +125,14 @@ Changes to these settings are picked up about a second after you save the file, 
 The mod writes what it sees to `FirstPersonPlus.log` next to it.
 
 ## Changelog
+
+### 2.4.1
+- Fixes while aiming.
+- Listed the problems with the sight dot and the neck under [Known issues](#known-issues).
+
+### 2.4
+- No shoulder in the picture while aiming (`hide_shoulder`, "Hide shoulder" in the menu).
+- Fixed the view zooming in with some reflex and holo sights: they keep your FOV again.
 
 ### 2.3
 - A rifle or shotgun no longer swings sideways across the picture when you stop aiming (`keep_gun_forward`).
@@ -138,7 +149,7 @@ The mod writes what it sees to `FirstPersonPlus.log` next to it.
 
 ### 2.0
 - The FOV now stays exactly the same at all times: walking, aiming and in vehicles (`vehicle_fov`).
-- Smaller reflex and holo sight dots while aiming, adjustable with `sight_dot_size`.
+- Added `sight_dot_size` for the reflex and holo dot (it turned out not to work, see [Known issues](#known-issues)).
 - Bodycam-style camera weight: the view trails your turns and catches up with a slight overshoot.
 - Leans into sideways movement and dips when you brake or accelerate.
 - Stronger, smoother motion, with a `smoothing` setting (default 1.5) for how soft it feels. It also works in vehicles, at a reduced strength.
