@@ -1,4 +1,4 @@
-// FirstPersonPlus.asi 2.0 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
+// FirstPersonPlus.asi 2.1 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
 //
 // Hooks the same point VODKA uses for its first-person FOV (the hand-off of the final camera frame to the
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
@@ -7,6 +7,7 @@
 //   - reflex / holo sight dot size while aiming: the game draws the dot in a pass of its own, and only
 //     that pass is drawn smaller, around the aim point (setting "sight_dot_size")
 //   - adjustable smoothing of the motion (setting "smoothing")
+//   - the view stays put while getting out of a vehicle (setting "steady_exit")
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
 //
 // Offsets and checks come from VODKA 0.7.0, apps/larp/src/first_person_fov.rs (GPL-3.0-or-later).
@@ -63,6 +64,7 @@ static void Notify(const char* s) { if (pShowNotification) pShowNotification(s);
 // ---------------------------------------------------------------- natives (script thread only)
 struct Ent { uint64_t a = 0, b = 0; };
 static void push(int v)       { pNativePush64((uint64_t)(int64_t)v); }
+static void push(float v)     { uint32_t u; memcpy(&u, &v, 4); pNativePush64(u); }
 static void push(bool v)      { pNativePush64(v ? 1 : 0); }
 static void push(Ent e)       { pNativePush64(e.a); pNativePush64(e.b); }
 static void pushAll() {}
@@ -79,15 +81,18 @@ const uint64_t IS_PLAYER_FREE_AIMING  = 0xB41E31626C906982;
 const uint64_t IS_AIM_CAM_ACTIVE      = 0x46F61F889670BA90;
 const uint64_t IS_PED_IN_ANY_VEHICLE  = 0xE2DA35F466854298;
 const uint64_t IS_PED_RAGDOLL         = 0xA7E3A4AAB81B1688;
+const uint64_t IS_PED_SITTING_IN_ANY_VEHICLE = 0x124601077D955A79;   // in a vehicle and not getting in or out
+const uint64_t CAM_SET_GAMEPLAY_WORLD_HEADING = 0x224E1DBA852E7778;  // (radians, 0 = at once, false)
 }
 
 // ---------------------------------------------------------------- settings
 struct Settings {
     int   toggleKey = 'J';
-    float fov = 120.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
+    float fov = 125.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
     float smoothing = 1.5f;      // 1 = light, higher = softer (filters slower, less jitter)
     bool  vehicleFov = true;     // the fixed FOV in vehicles too
+    bool  steadyExit = true;     // keep the view still while getting out of a vehicle
     float dotSize = 0.4f;        // reflex / holo sight dot while aiming: 1 = the game's size
     bool  vignette = true;
 } S;
@@ -100,9 +105,11 @@ static const char* kDefaultIni =
 "\r\n[Camera]\r\n"
 "; First-person FOV, horizontal degrees at 16:9 (like VODKA's setting). It never zooms, aiming or in vehicles.\r\n"
 "; 0 = leave the FOV alone (keeps VODKA's FOV and the game's zoom)\r\n"
-"fov=120\r\n"
+"fov=125\r\n"
 "; The FOV stays the same at all times. Also in vehicles: 1 = yes, 0 = leave vehicles alone\r\n"
 "vehicle_fov=1\r\n"
+"; Keep looking the same way while getting out of a vehicle, instead of spinning round: 1 = yes, 0 = no\r\n"
+"steady_exit=1\r\n"
 "; Size of the reflex / holo sight dot while aiming: 1 = the game's own size, 0.4 = 40% of it (0.1 to 1)\r\n"
 "sight_dot_size=0.4\r\n"
 
@@ -137,9 +144,10 @@ static void LoadSettings() {
         char d[32]; snprintf(d, sizeof d, "%g", def); GetPrivateProfileStringA(sec, key, d, b, sizeof b, ini);
         float v = (float)atof(b); return v >= lo ? (v <= hi ? v : hi) : lo; };
     GetPrivateProfileStringA("General", "toggle_key", "J", b, sizeof b, ini); n.toggleKey = ParseKey(b);
-    n.fov = flt("Camera", "fov", 120.f, 0.f, 130.f);
+    n.fov = flt("Camera", "fov", 125.f, 0.f, 130.f);
     if (n.fov != 0.f && n.fov < 60.f) n.fov = 60.f;
     n.vehicleFov = flt("Camera", "vehicle_fov", 1.f, 0.f, 1.f) != 0.f;
+    n.steadyExit = flt("Camera", "steady_exit", 1.f, 0.f, 1.f) != 0.f;
     n.dotSize = flt("Camera", "sight_dot_size", 0.4f, 0.1f, 1.f);
     n.sway = flt("Motion", "sway", 1.f, 0.f, 5.f);  n.shake = flt("Motion", "shake", 1.f, 0.f, 5.f);
     n.lag = flt("Motion", "lag", 1.f, 0.f, 5.f);    n.recoil = flt("Motion", "recoil", 1.f, 0.f, 5.f);
@@ -260,16 +268,18 @@ static void Rotate(float* f, float pitch, float yaw, float roll) {
     f[0] = R.x; f[1] = R.y; f[2] = R.z; f[4] = F.x; f[5] = F.y; f[6] = F.z; f[8] = U.x; f[9] = U.y; f[10] = U.z;
 }
 
+static bool g_motionReset = false;                               // camera thread: start the motion afresh
 static void ApplyMotion(float* f, float dt) {
     V3 F{f[4], f[5], f[6]}, P{f[12], f[13], f[14]};
     static bool have = false; static V3 lastP, lastF; static float t = 0, phase = 0, speedS = 0, vzS = 0, airT = 0, aimB = 0;
     static float lagYaw = 0, lagPitch = 0;                // visual lag when turning (degrees)
     static Spring kPitch, kRoll, kYaw;
     t += dt;
-    if (!have || len(P - lastP) > 3.f) { have = true; lastP = P; lastF = F; lagYaw = lagPitch = 0; kPitch = kRoll = kYaw = Spring(); return; }
+    if (g_motionReset) { g_motionReset = false; have = false; }
+    if (!have) { have = true; lastP = P; lastF = F; lagYaw = lagPitch = 0; kPitch = kRoll = kYaw = Spring(); return; }
     static V3 velS{0, 0, 0};
     V3 velRaw = (P - lastP) * (1.f / dt);
-    if (len(velRaw) > 40.f) velRaw = velS;                       // spike (repeated / skipped frame): ignore
+    if (len(velRaw) > 40.f) velRaw = velS;                       // spike (skipped frame, map sector crossed): ignore
     velS = velS + (velRaw - velS) * (1.f - expf(-14.f / S.smoothing * dt));
     V3 vel = velS;
     // this frame's turn (degrees/s) from the forward vector
@@ -503,6 +513,45 @@ static bool InstallVignette() {
     return true;
 }
 
+// ---------------------------------------------------------------- steady view while getting out of a vehicle
+// Getting out, the game swings its first-person camera round (up to half a turn in half a second). While the
+// player gets out we keep showing the direction they were looking in, and the script thread asks the game to
+// turn its own camera there too, so both agree when we let go. Whatever is still left between them is then
+// eased out along the shorter side instead of jumping.
+//[exit-core
+static float WrapPi(float a) { a = fmodf(a, 2.f * PI); return a > PI ? a - 2.f * PI : (a < -PI ? a + 2.f * PI : a); }
+static float Heading(const float* f) { return atan2f(-f[4], f[5]); }
+static void TurnWorld(float* f, float a) {                       // around the world's vertical, keeps pitch and roll
+    float c = cosf(a), s = sinf(a);
+    for (int r = 0; r < 12; r += 4) { float x = f[r], y = f[r + 1]; f[r] = x * c - y * s; f[r + 1] = x * s + y * c; }
+}
+struct ExitHold {
+    bool have = false, holding = false; float heading = 0, off = 0, from = 0, t = 0, T = 0, worst = 0;
+    // game: this frame's heading; returns how far to turn the picture. dt = 0 for a repeated frame.
+    float step(float game, bool leaving, float dt) {
+        if (leaving && have) {
+            if (!holding) { holding = true; heading = WrapPi(heading); worst = 0; }
+            off = WrapPi(heading - game); if (fabsf(off) > worst) worst = fabsf(off);
+            from = off; t = 0; T = clampf(fabsf(off) / (150.f * D2R), 0.2f, 1.2f);
+            return off;
+        }
+        if (holding) { holding = false; }
+        if (from != 0.f) {
+            t += dt; float u = t >= T ? 1.f : t / T; u = u * u * (3.f - 2.f * u);
+            off = from * (1.f - u); if (t >= T) { off = from = 0; }
+        }
+        heading = game + off; have = true;                       // where the picture looks now: held if they get out next
+        return off;
+    }
+    void reset() { *this = ExitHold(); }
+};
+//]exit-core
+static ExitHold g_exit;                                          // camera thread only
+static std::atomic<bool>  g_leaving{false};                      // script: the player is getting out
+static std::atomic<bool>  g_exitActive{false};                   // camera: the view is being held
+static std::atomic<float> g_exitHeading{0}, g_exitOff{0}, g_exitWorst{0};
+static std::atomic<DWORD> g_exitFrame{0};                        // when the camera last held a frame
+
 // Called on the camera thread, just before the frame is handed to the renderer (and before VODKA's hook)
 extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al entrar*/) {
     uintptr_t b = g_base;
@@ -567,6 +616,16 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
         Log(layout ? "camera matrix recognised: motion enabled" : "camera matrix NOT recognised: FOV only (see the frame dump)");
     }
     if (layout == 1 && LayoutOk(frame)) {
+        {
+            // The frame's position is relative to a map sector and jumps when crossing one, so it says nothing here
+            static DWORD lastMs = 0; DWORD ms = GetTickCount();
+            if (ms - lastMs > 500) { g_exit.reset(); g_motionReset = true; }      // first person just came back
+            lastMs = ms;
+            float off = g_exit.step(Heading(frame), g_leaving.load() && S.steadyExit, repeat ? 0.f : dt);
+            g_exitHeading.store(g_exit.heading); g_exitOff.store(off); g_exitWorst.store(g_exit.worst);
+            g_exitActive.store(g_exit.holding); if (g_exit.holding) g_exitFrame.store(ms);
+            if (off != 0.f) TurnWorld(frame, off);
+        }
         V3 aim = norm(V3{frame[4], frame[5], frame[6]});            // where the game aims, before our motion
         if (repeat) Rotate(frame, g_lastPitch, g_lastYaw, g_lastRoll); else ApplyMotion(frame, dt);
         static float dotB = 0.f;                                     // eases in and out with aiming
@@ -640,11 +699,47 @@ static bool InstallHook() {
 }
 
 // ---------------------------------------------------------------- script thread
+// Getting out = attached to a vehicle but no longer just sitting in it, after having sat in it. Runs every tick.
+//[leave-core
+struct LeaveState {
+    bool seated = false, leaving = false; DWORD seatedAt = 0, start = 0, lastIn = 0;
+    bool step(bool inVeh, bool sitting, bool stop, DWORD now) {
+        if (stop) { seated = leaving = false; return false; }
+        if (sitting) { if (!seated) seatedAt = now; seated = true; leaving = false; return false; }
+        if (seated && !leaving) {
+            seated = false;
+            if (inVeh && now - seatedAt > 300) { leaving = true; start = lastIn = now; }
+        }
+        if (leaving) {
+            if (inVeh) lastIn = now;
+            if (now - lastIn > 350 || now - start > 5000) leaving = false;      // out and settled, or stuck
+        }
+        return leaving;
+    }
+};
+//]leave-core
+static void SteadyExit(Ent ped, bool exists) {
+    static LeaveState st; static bool was = false; static int asked = 0;
+    bool stop = !exists || !S.steadyExit || !g_on.load() || callB(N::IS_PED_RAGDOLL, ped);
+    bool in = !stop && callB(N::IS_PED_IN_ANY_VEHICLE, ped, false, false, false);
+    bool sit = in && callB(N::IS_PED_SITTING_IN_ANY_VEHICLE, ped);
+    bool now = st.step(in, sit, stop, GetTickCount());
+    if (now && !was) asked = 0;
+    g_leaving.store(now);
+    // only while the picture really is in first person and held, and only if the game's camera looks elsewhere
+    if (now && g_exitActive.load() && GetTickCount() - g_exitFrame.load() < 100 && fabsf(g_exitOff.load()) > 1.5f * D2R) {
+        call(N::CAM_SET_GAMEPLAY_WORLD_HEADING, g_exitHeading.load(), 0.f, false); ++asked;
+    }
+    if (was && !now && g_exitActive.load())
+        Log("got out of a vehicle: view held, the game's camera turned up to %.0f degrees away, %.0f left at the end (asked it back %d times)",
+            g_exitWorst.load() / D2R, fabsf(g_exitOff.load()) / D2R, asked);
+    was = now;
+}
 static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w) GetWindowThreadProcessId(w, &pid); return pid == GetCurrentProcessId(); }
 
 static void ScriptMain() {
     LoadSettings();
-    Log("FirstPersonPlus 2.0 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
+    Log("FirstPersonPlus 2.1 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
@@ -668,7 +763,9 @@ static void ScriptMain() {
             }
         }
         Ent ped = callE(N::PLAYER_PED_ID);
-        if (callB(N::DOES_ENTITY_EXIST, ped)) {
+        bool exists = callB(N::DOES_ENTITY_EXIST, ped);
+        SteadyExit(ped, exists);
+        if (exists) {
             if (S.recoil > 0 && callB(N::IS_PED_SHOOTING, ped)) { static DWORD lastShot = 0; DWORD t = GetTickCount(); if (t - lastShot > 60) { g_shots.fetch_add(1); lastShot = t; } }
             if (tick % 3 == 0) {
                 g_aiming.store(callB(N::IS_PLAYER_FREE_AIMING, 0) || callB(N::IS_AIM_CAM_ACTIVE));
