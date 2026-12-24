@@ -121,6 +121,9 @@ The mod writes what it sees to `FirstPersonPlus.log` next to it.
 
 ## Changelog
 
+### 2.2
+- Fixed stutter and visual artifacts while getting in and out of vehicles.
+
 ### 2.1
 - The project is now called **VICam**.
 - In-game menu to change every setting live (`U`). The **J** key no longer turns the mod on and off.
