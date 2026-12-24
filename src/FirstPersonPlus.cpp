@@ -1,4 +1,4 @@
-// FirstPersonPlus.asi 2.2 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
+// FirstPersonPlus.asi 2.3 - for VODKA + ViceHook (Xbox Series 1.0.2.1)
 //
 // Hooks the same point VODKA uses for its first-person FOV (the hand-off of the final camera frame to the
 // renderer, title+0xc6cb20 -> 0xf51cb0) and chains in front of VODKA's hook, so it edits the game's own
@@ -8,6 +8,7 @@
 //     that pass is drawn smaller, around the aim point (setting "sight_dot_size")
 //   - adjustable smoothing of the motion (setting "smoothing")
 //   - the view stays steady while getting in and out of a vehicle (setting "steady_exit")
+//   - a long gun is lowered straight down instead of being dragged sideways across the picture (setting "keep_gun_forward")
 //   - in-game menu for every setting, live (setting "menu_key", U by default)
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
 //
@@ -67,17 +68,23 @@ static HMODULE g_self;
 static char    g_dir[MAX_PATH];
 static CRITICAL_SECTION g_logLock;
 
-static void Log(const char* fmt, ...) {
-    char buf[600];
-    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
-    EnterCriticalSection(&g_logLock);
+// Lines are kept in memory and written by a thread of its own: opening a file takes milliseconds, and the callers are
+// the game's own threads in the middle of a frame.
+static std::string g_logText; static bool g_logThread = false;
+static void LogFlush() {
+    std::string t; EnterCriticalSection(&g_logLock); t.swap(g_logText); LeaveCriticalSection(&g_logLock);
+    if (t.empty()) return;
     char path[MAX_PATH]; snprintf(path, sizeof path, "%sFirstPersonPlus.log", g_dir);
-    if (FILE* f = fopen(path, "a")) {
-        SYSTEMTIME t; GetLocalTime(&t);
-        fprintf(f, "[%02d:%02d:%02d] %s\n", t.wHour, t.wMinute, t.wSecond, buf);
-        fclose(f);
-    }
-    LeaveCriticalSection(&g_logLock);
+    if (FILE* f = fopen(path, "a")) { fwrite(t.data(), 1, t.size(), f); fclose(f); }
+}
+static DWORD WINAPI LogThread(LPVOID) { for (;;) { Sleep(500); LogFlush(); } return 0; }
+static void Log(const char* fmt, ...) {
+    char buf[600], line[640];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    SYSTEMTIME t; GetLocalTime(&t);
+    snprintf(line, sizeof line, "[%02d:%02d:%02d] %s\n", t.wHour, t.wMinute, t.wSecond, buf);
+    EnterCriticalSection(&g_logLock); if (g_logText.size() < 200000) g_logText += line; LeaveCriticalSection(&g_logLock);
+    if (!g_logThread) LogFlush();                                 // loading: nothing is running yet
 }
 static void Notify(const char* s) { if (pShowNotification) pShowNotification(s); }
 
@@ -108,6 +115,13 @@ const uint64_t GET_VEHICLE_PED_IS_USING = 0xE5D157829F6B52FE;        // (ped, fa
 const uint64_t GET_ENTITY_COORDS = 0x6C660BB25792A0F9;               // (entity, false) -> x, y, z floats
 const uint64_t GET_ENTITY_SPEED = 0x5ACC207E04945AEF;
 const uint64_t GET_ENTITY_HEADING = 0x91D0AAF83DCF226A;              // radians, 0 to 2 pi, counter-clockwise like our own
+const uint64_t GET_PED_BONE_INDEX = 0x41A551CEC0BD72F7, IS_PED_RELOADING = 0x739BA6AEDB4EFF39;
+const uint64_t GET_PED_BONE_COORDS = 0xBF1794B1E83F8039;             // (ped, bone tag, offset in the bone's axes)
+const uint64_t GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS = 0x4F1ED7B7E7660CD7;
+// (ped, 0 = right hand): only looks. Never GET_WEAPON_OBJECT_FROM_PED here: it takes the gun out of the hand
+const uint64_t GET_CURRENT_PED_WEAPON_ENTITY_INDEX = 0x650F4A03C4C6F56C;
+const uint64_t IS_PED_CLIMBING = 0xB74019DCAC1734B0;
+const uint64_t IS_PED_SWIMMING = 0xED6A4B3D621CD89C;
 const uint64_t CAM_SET_GAMEPLAY_WORLD_HEADING = 0x224E1DBA852E7778;  // (radians, 0 = at once, true = not a camera cut)
 }
 
@@ -119,6 +133,7 @@ struct Settings {
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
     float smoothing = 1.5f;      // 1 = light, higher = softer (filters slower, less jitter)
     bool  vehicleFov = true;     // the fixed FOV in vehicles too
+    bool  gunForward = true;     // turn a lowered long gun back ahead
     bool  steadyExit = true;     // keep the view still while getting out of a vehicle
     float dotSize = 0.4f;        // reflex / holo sight dot while aiming: 1 = the game's size
     bool  vignette = true;
@@ -139,6 +154,8 @@ static const char* kDefaultIni =
 "vehicle_fov=1\r\n"
 "; Steady view while getting in and out of a vehicle, instead of spinning round: 1 = yes, 0 = no\r\n"
 "steady_exit=1\r\n"
+"; Keep a lowered rifle or shotgun pointing ahead, instead of sideways across the picture: 1 = yes, 0 = no\r\n"
+"keep_gun_forward=1\r\n"
 "; Size of the reflex / holo sight dot while aiming: 1 = the game's own size, 0.4 = 40% of it (0.1 to 1)\r\n"
 "sight_dot_size=0.4\r\n"
 
@@ -190,6 +207,7 @@ static void LoadSettings() {
     if (n.fov != 0.f && n.fov < 60.f) n.fov = 60.f;
     n.vehicleFov = flt("Camera", "vehicle_fov", 1.f, 0.f, 1.f) != 0.f;
     n.steadyExit = flt("Camera", "steady_exit", 1.f, 0.f, 1.f) != 0.f;
+    n.gunForward = flt("Camera", "keep_gun_forward", 1.f, 0.f, 1.f) != 0.f;
     n.dotSize = flt("Camera", "sight_dot_size", 0.4f, 0.1f, 1.f);
     n.sway = flt("Motion", "sway", 1.f, 0.f, 5.f);  n.shake = flt("Motion", "shake", 1.f, 0.f, 5.f);
     n.lag = flt("Motion", "lag", 1.f, 0.f, 5.f);    n.recoil = flt("Motion", "recoil", 1.f, 0.f, 5.f);
@@ -313,6 +331,7 @@ static void Rotate(float* f, float pitch, float yaw, float roll) {
     f[0] = R.x; f[1] = R.y; f[2] = R.z; f[4] = F.x; f[5] = F.y; f[6] = F.z; f[8] = U.x; f[9] = U.y; f[10] = U.z;
 }
 
+static bool g_zoomed = false;                                 // camera thread: the game itself is zoomed far in
 static float g_calm = 0;                                          // camera thread: 1 while getting in or out, less motion then
 static bool g_motionReset = false;                               // camera thread: start the motion afresh
 static void ApplyMotion(float* f, float dt) {
@@ -406,6 +425,7 @@ static void ApplyMotion(float* f, float dt) {
     float roll  = (stepRoll + brR + shR + turnRoll + strafeRoll + kRoll.x) * D2R;
     if (inVeh) { pitch *= 0.4f; yaw *= 0.4f; roll *= 0.4f; }
     { float k = 1.f - 0.7f * g_calm; pitch *= k; yaw *= k; roll *= k; }
+    if (g_zoomed) pitch = yaw = roll = 0.f;                    // that much closer, our motion would be far too much: the game's own only
     // final filter: removes frame-to-frame jumps without slowing the motion
     static float oP = 0, oY = 0, oR = 0;
     { float fr = 9.f / S.smoothing; oP = approach(oP, pitch, fr, dt); oY = approach(oY, yaw, fr, dt); oR = approach(oR, roll, fr, dt); }
@@ -613,6 +633,7 @@ static void PitchBy(float* f, float a) {                         // up and down,
 //]exit-core
 static ExitHold g_exit;                                          // camera thread only
 static std::atomic<int>   g_move{MOVE_NONE};                     // script: the player is getting in or out
+static std::atomic<float> g_viewHeading{0};                      // camera: which way the player looks, before our motion
 static std::atomic<float> g_vehHeading{0};                       // script: which way that vehicle points
 static std::atomic<bool>  g_exitActive{false};                   // camera: the view is being steadied
 static std::atomic<float> g_exitHeading{0}, g_exitOff{0}, g_exitWorst{0};
@@ -678,7 +699,9 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
 
     // Fixed FOV: exactly the same angle in every first-person frame, aiming, on foot or in a vehicle. The
     // frame's FOV is written whatever the game (or another hook) put there, so aiming can never differ.
-    if (S.fov > 0.f && std::isfinite(*lens) && *lens >= 1.f && *lens <= 130.f) {
+    // Except where the game itself zooms far in (18 degrees and less; ordinary aiming stays above 40).
+    g_zoomed = std::isfinite(*lens) && *lens > 0.5f && *lens < 30.f;
+    if (!g_zoomed && S.fov > 0.f && std::isfinite(*lens) && *lens >= 1.f && *lens <= 130.f) {
         float v = 2.f * atanf(tanf(S.fov * 0.5f * D2R) * (9.f / 16.f)) / D2R;
         if (v >= 1.f && v <= 130.f) *lens = v;
     }
@@ -701,7 +724,7 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
             g_exitActive.store(g_exit.mode != MOVE_NONE); if (g_exit.mode) g_exitFrame.store(ms);
             if (g_exit.off != 0.f) TurnWorld(frame, g_exit.off);
             if (g_exit.offP != 0.f) PitchBy(frame, g_exit.offP);
-            g_calm = g_exit.calm;
+            g_calm = g_exit.calm; g_viewHeading.store(Heading(frame));
             // The game also marks its own switch between the on-foot and vehicle cameras as a cut. The picture we show
             // runs on smoothly, so that is only true if the camera also moved: then the mark stays.
             {
@@ -862,6 +885,301 @@ static void SteadyExit(Ent ped, bool exists) {
 }
 static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w) GetWindowThreadProcessId(w, &pid); return pid == GetCurrentProcessId(); }
 
+// ---------------------------------------------------------------- the gun stays forward
+//[arms-core
+struct Quat { float x, y, z, w; };
+static Quat qmul(const Quat& a, const Quat& b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+static Quat qinv(const Quat& a) { return {-a.x, -a.y, -a.z, a.w}; }
+static float qdot(const Quat& a, const Quat& b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+static Quat qnorm(Quat a) { float l = sqrtf(qdot(a, a)); if (!(l > 1e-6f)) return {0, 0, 0, 1}; l = 1.f / l; return {a.x * l, a.y * l, a.z * l, a.w * l}; }
+static V3 qrot(const Quat& q, V3 v) { V3 u{q.x, q.y, q.z}, t = cross(u, v) * 2.f; return v + t * q.w + cross(u, t); }
+static Quat qup(float a) { return {0, 0, sinf(a * 0.5f), cosf(a * 0.5f)}; }
+static float qangle(const Quat& a, const Quat& b) { return 2.f * acosf(clampf(fabsf(qdot(a, b)), 0.f, 1.f)); }
+static Quat qslerp(const Quat& a, Quat b, float t) {
+    float c = qdot(a, b); if (c < 0) { b = {-b.x, -b.y, -b.z, -b.w}; c = -c; }
+    float p = 1.f - t, q = t;
+    if (c < 0.9995f) { float th = acosf(c), s = sinf(th); p = sinf(p * th) / s; q = sinf(q * th) / s; }
+    return qnorm({a.x * p + b.x * q, a.y * p + b.y * q, a.z * p + b.z * q, a.w * p + b.w * q});
+}
+static float turnOf(V3 d) { return atan2f(-d.x, d.y); }          // heading of a direction
+static float wrapPi(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
+
+// The arms while a long gun is lowered. The game's own way down lifts the right elbow and drags the gun flat across
+// the picture. Here the arms go straight from where they are to the resting pose, seen earlier with the same gun, and
+// are handed back once the game's own move has arrived there too. Only the arms: the body, the head and so the camera
+// stay the game's. It works inside the game's pose pass: exact, on every frame.
+struct PoseHold {
+    static const int MAX = 1024;
+    enum { IDLE, HOLDING, LOWERING };
+    // the skeleton: BASE are the two collarbones, FIRST the one that comes first
+    int bones = 0, base[2] = {-1, -1}, first = -1, hand = -1; int16_t parent[MAX]; uint8_t in[MAX], chain[MAX];                  // CHAIN: collarbone to right hand
+    // from the script thread
+    bool aiming = false, want = false; uint64_t gun = 0; V3 barrel{1, 0, 0}; bool barrelKnown = false; float heading = 0;
+    // A collarbone's turn is in the character's axes, the other bones' in their parent's
+    struct Bone { Quat q; V3 p; } live[MAX], shown[MAX], from[MAX], rest[MAX]; Quat liveEnt[MAX];
+    Quat restHand{0, 0, 0, 1}, handWas{0, 0, 0, 1}; float fromOff = 0, restOff = 0; uint64_t restGun = 0; bool haveRest = false, seen = false; double at = 0;
+    int mode = IDLE; float w = 0, w0 = 0, p = 0, dur = 0, t = 0, s = 0, quiet = 0, calm = 0, idle = 0; bool wasAiming = false, armed = false, toRest = false; double armedAt = 0, restAt = 0;
+    float off = 0, aside = 0, rise = 0, asideWas = 0; bool facing = false; Quat fromFix{0, 0, 0, 1}, restFix{0, 0, 0, 1};
+    int holds = 0; float heldFor = 0, worstLive = 0; bool settled = false;                  // for the log
+
+    void leave(float seconds) { mode = LOWERING; w0 = w; p = 0; dur = seconds; }
+    static float ease(float x) { return x * x * (3.f - 2.f * x); }
+    // Once per pose, before the first collarbone. ROOT: the character's turn in the pose. VIEW: where the player looks.
+    void frame(const Quat& root, float view, double now) {
+        float dt = at > 0 ? (float)(now - at) : 0.f; bool gap = dt > 0.25f; dt = clampf(dt, 0.f, 0.1f); at = now;
+        float body = turnOf(qrot(root, V3{0, 1, 0})), offWas = off;
+        facing = fabsf(body) > 0.001f && fabsf(wrapPi(body - heading)) < 35.f * D2R;   // the pose is in the world's axes, not the character's
+        off = wrapPi(view - (facing ? body : heading));
+        if (gap) { w = 0; mode = IDLE; seen = false; }
+        if (seen && dt > 0) {
+            const Quat h = liveEnt[hand]; float speed = qangle(h, handWas) / dt; handWas = h;
+            V3 b = qrot(h, barrel); aside = wrapPi(turnOf(b) - offWas); rise = asinf(clampf(b.z, -1.f, 1.f));
+            bool leaving = fabsf(aside) > asideWas + 0.3f * D2R; asideWas = fabsf(aside);
+            bool let = wasAiming && !aiming, up = !wasAiming && aiming; wasAiming = aiming;
+            // The resting pose: carried for a moment, still, off to the side and pointing up a little
+            idle = mode == IDLE && !aiming ? idle + dt : 0.f;
+            bool low = barrelKnown && fabsf(aside) > 12.f * D2R && fabsf(aside) < 50.f * D2R && rise > 8.f * D2R && rise < 50.f * D2R;
+            calm = low && speed < 60.f * D2R ? calm + dt : 0.f;
+            if (haveRest && gun != restGun && w <= 0.f) haveRest = false;
+            if (gun && idle > 0.3f && calm > 0.15f && fabsf(offWas) < 25.f * D2R && (!haveRest || now - restAt > 0.5)) { restAt = now; memcpy(rest, live, sizeof(Bone) * bones); restHand = h; restOff = offWas; restGun = gun; haveRest = true; }
+            // The game's aiming signal drops out for a moment again and again while aiming. So letting go only arms this;
+            // it starts when the gun really leaves the line of sight, which it does not do while aiming or being raised.
+            if (let) { armed = true; armedAt = now; }
+            if (aiming || !want || now - armedAt > 0.6) armed = false;
+            t += dt;
+            if (!want) { if (mode == HOLDING) leave(0.12f); }
+            else if (armed && barrelKnown && leaving && fabsf(aside) > 4.f * D2R) {
+                memcpy(from, w > 0.f ? shown : live, sizeof(Bone) * bones); fromOff = offWas; toRest = haveRest && restGun == gun;
+                armed = false; mode = HOLDING; w = 1; t = s = quiet = 0; ++holds; heldFor = worstLive = 0; settled = false;
+            } else if (up && mode == HOLDING) leave(0.15f);
+            if (mode == HOLDING) {
+                heldFor = t; worstLive = fmaxf(worstLive, fabsf(aside)); s = toRest ? ease(clampf(t / 0.38f, 0.f, 1.f)) : 0.f;
+                // the game's own move is over: it has come to the same place, or to rest somewhere like it
+                bool there = toRest ? qangle(h, qmul(qup(wrapPi(offWas - restOff)), restHand)) < 15.f * D2R : low && speed < 90.f * D2R;
+                quiet = there ? quiet + dt : 0.f;
+                if (t > 0.40f && quiet > 0.06f) { settled = true; leave(toRest ? 0.25f : 0.32f); }
+                else if (t > 1.2f) leave(0.35f);
+            } else if (mode == LOWERING) {
+                p = clampf(p + dt / dur, 0.f, 1.f); w = w0 * (1.f - ease(p));
+                if (p >= 1.f) { mode = IDLE; w = 0; }
+            }
+        }
+        // keeps to the view while the feet catch up
+        auto fix = [&](float was) { return qup(clampf(wrapPi(off - was), -75.f * D2R, 75.f * D2R)); };
+        fromFix = fix(fromOff); restFix = fix(restOff);
+        seen = true;
+    }
+    // One bone, parents first. LQ, LP: its place in its parent's axes. PARENTENT: a collarbone's parent in the character's axes.
+    bool bone(int i, Quat& lq, V3& lp, const Quat& parentEnt) {
+        const bool b = i == base[0] || i == base[1]; const Quat q = lq;
+        if (chain[i]) liveEnt[i] = qnorm(qmul(b ? parentEnt : liveEnt[parent[i]], q));
+        live[i] = {b ? qmul(parentEnt, q) : q, lp};
+        if (w <= 0.f) return false;                                // most of the time that is all
+        Quat to = b ? qmul(fromFix, from[i].q) : from[i].q; V3 tp = from[i].p;
+        if (toRest && s > 0.f) { to = qslerp(to, b ? qmul(restFix, rest[i].q) : rest[i].q, s); tp = tp + (rest[i].p - tp) * s; }
+        shown[i].q = qslerp(qnorm(live[i].q), qnorm(to), w); shown[i].p = lp + (tp - lp) * w;
+        lq = b ? qnorm(qmul(qinv(parentEnt), shown[i].q)) : shown[i].q; lp = shown[i].p;
+        return true;
+    }
+};
+//]arms-core
+namespace B {                                                    // bone tags: (ElfHash of the name % 0xFE8F) + 0x170
+const int CLAVICLE_L = 0x7612, CLAVICLE_R = 0xD612, CHEST = 0x384D /* SKEL_SPINE3 */, HAND_L = 0x872E, HAND_R = 0x590E;
+}
+// The game's pose pass (found by ViceHook, which hooks the same call for its bone functions; ours goes in front of it).
+// The skeleton: +0 pose buffer, +0x14 parts, +0x18 the parts' bone data (count at +0x6C), +0x1D8 poses in the buffer.
+// The buffer: a local pose per bone, the character's own place, a pose per bone in the world, then which pose is whose.
+namespace P {
+const uintptr_t FETCH_CALL = 0x04da5991, PARENT = 0x04da5a50, SKELETON = 0x04e258a0, ENTITY_REF = 0x0526e340;
+struct Code { uintptr_t at; uint8_t b[14]; int n; } const CODE[] = {
+    {0x04da5988, {0x4d, 0x89, 0xe9, 0x41, 0x89, 0xc6, 0xc5, 0xf8, 0x77}, 9}, {0x04da5996, {0x48, 0x89, 0xd9, 0x44, 0x89, 0xe2}, 6},
+    {PARENT, {0x4c, 0x8b, 0x41, 0x18, 0x8b, 0x81, 0xd0, 0x01, 0, 0}, 10}, {SKELETON, {0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce}, 8},
+    {ENTITY_REF, {0x56, 0x48, 0x83, 0xec, 0x20, 0xe8}, 6}};
+}
+#define GAMECALL __attribute__((ms_abi))
+typedef BOOL (*fn_boneRotationSet)(Ent, int, float, float, float);
+typedef void (*fn_boneClear)(Ent, int);
+static fn_boneRotationSet pBoneRotationSet;
+static fn_boneClear       pBoneRotationClear;
+typedef void* (GAMECALL *fn_entityRef)(const Ent*);
+typedef uint8_t* (GAMECALL *fn_skeleton)(void*);
+typedef int (GAMECALL *fn_parent)(void*, int);
+static fn_entityRef g_entityRef; static fn_skeleton g_skeletonOf; static fn_parent g_parentOf;
+static PoseHold g_pose; static std::atomic_flag g_poseLock = ATOMIC_FLAG_INIT; static std::atomic<uint64_t>* g_poseSkel = nullptr;
+static std::atomic<int> g_posePasses{0}; static uint64_t g_poseIs = 0;   // the player's skeleton; the hook gets it only while a gun is out
+struct PoseGuard { PoseGuard() { while (g_poseLock.test_and_set(std::memory_order_acquire)) __builtin_ia32_pause(); } ~PoseGuard() { g_poseLock.clear(std::memory_order_release); } };
+
+// For each bone of the player's skeleton, right after the game fetched its animated place (OUT: turn, position, scale)
+static void GAMECALL OnBone(float* out, uint8_t* skel, int i) {
+    if (i < 0 || i >= PoseHold::MAX) return;
+    PoseGuard guard;
+    PoseHold& g = g_pose;
+    if (i >= g.bones || !g.in[i]) return;
+    Quat parentEnt{0, 0, 0, 1};
+    if (i == g.base[0] || i == g.base[1]) {
+        const uint8_t* buf = *(uint8_t**)skel; const int n = *(int*)(skel + 0x1d8);
+        if (!buf || n <= 0 || n > 8192) return;
+        Quat root; memcpy(&root, buf + (size_t)n * 48, 16); root = qnorm(root);
+        const int m = ((const int16_t*)(buf + (size_t)n * 96 + 0x30))[g.parent[i]];
+        if (m < 0 || m >= n) return;
+        Quat pq; memcpy(&pq, buf + (size_t)n * 48 + 0x30 + (size_t)m * 48, 16);
+        if (i == g.first) {
+            static LARGE_INTEGER fq; LARGE_INTEGER now; if (!fq.QuadPart) QueryPerformanceFrequency(&fq);
+            QueryPerformanceCounter(&now);
+            g.frame(root, g_viewHeading.load(), (double)now.QuadPart / (double)fq.QuadPart);
+            g_posePasses.fetch_add(1, std::memory_order_relaxed);
+        }
+        parentEnt = qnorm(qmul(qinv(root), pq));
+    }
+    if (!g.seen) return;                                                         // the first collarbone starts it
+    Quat q; V3 p; memcpy(&q, out, 16); memcpy(&p, out + 4, 12);
+    if (g.bone(i, q, p, parentEnt)) { memcpy(out, &q, 16); memcpy(out + 4, &p, 12); }
+}
+
+static bool InstallPose(Ent ped) {
+    for (auto& c : P::CODE) if (memcmp((void*)(g_base + c.at), c.b, c.n) != 0) { Log("gun forward: unexpected code at title+%llx, left off", (unsigned long long)c.at); return false; }
+    // ViceHook puts its own hook in at the first bone it is asked to turn, and only if nobody was there before: let it
+    if (pBoneRotationSet && pBoneRotationClear) { pBoneRotationSet(ped, B::CHEST, 0, 0, 0); pBoneRotationClear(ped, B::CHEST); }
+    uint8_t* site = (uint8_t*)(g_base + P::FETCH_CALL);
+    if (site[0] != 0xE8) { Log("gun forward: no call at title+%llx, left off", (unsigned long long)P::FETCH_CALL); return false; }
+    int32_t rel; memcpy(&rel, site + 1, 4); uint64_t next = (uint64_t)(site + 5) + (int64_t)rel;
+    uint8_t* stub = (uint8_t*)AllocNear((uintptr_t)site);
+    if (!stub) { Log("gun forward: no memory near the game"); return false; }
+    // Every other character goes straight on; the player's bones (rbx: the skeleton, r12d: the bone) come by us
+    uint8_t c[128]; int k = 0; const int NEXT = 0x80, SKEL = 0x88, FN = 0x90;
+    auto e = [&](std::initializer_list<uint8_t> l) { for (uint8_t x : l) c[k++] = x; };
+    auto rip = [&](int data) { int32_t d = data - (k + 4); memcpy(c + k, &d, 4); k += 4; };
+    e({0x48, 0x3B, 0x1D}); rip(SKEL); e({0x74, 0x06});                          // cmp rbx,[skel]; je +6
+    e({0xFF, 0x25}); rip(NEXT);                                                 // jmp [next]
+    e({0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0x4C, 0x24, 0x30});                  // sub rsp,38h; mov [rsp+30h],rcx
+    e({0xFF, 0x15}); rip(NEXT);                                                 // call [next]
+    e({0x48, 0x8B, 0x4C, 0x24, 0x30, 0x48, 0x89, 0xDA, 0x45, 0x89, 0xE0});      // mov rcx,[rsp+30h]; mov rdx,rbx; mov r8d,r12d
+    e({0xFF, 0x15}); rip(FN); e({0x48, 0x83, 0xC4, 0x38, 0xC3});                // call [OnBone]; add rsp,38h; ret
+    memcpy(stub, c, k); uint64_t fn = (uint64_t)&OnBone, none = 0;
+    memcpy(stub + NEXT, &next, 8); memcpy(stub + SKEL, &none, 8); memcpy(stub + FN, &fn, 8);
+    FlushInstructionCache(GetCurrentProcess(), stub, k);
+    intptr_t nrel = (intptr_t)stub - (intptr_t)(site + 5);
+    if (nrel < INT32_MIN || nrel > INT32_MAX) { Log("gun forward: hook ended up too far away"); return false; }
+    uintptr_t q = (uintptr_t)site & ~(uintptr_t)7;                              // the call's five bytes sit in one aligned eight
+    if ((uintptr_t)site + 5 > q + 8) { Log("gun forward: the call cannot be changed safely"); return false; }
+    g_entityRef = (fn_entityRef)(g_base + P::ENTITY_REF); g_skeletonOf = (fn_skeleton)(g_base + P::SKELETON); g_parentOf = (fn_parent)(g_base + P::PARENT);
+    DWORD old;
+    if (!VirtualProtect((void*)q, 8, PAGE_EXECUTE_READWRITE, &old)) { Log("gun forward: VirtualProtect failed"); return false; }
+    LONG64 cur = *(volatile LONG64*)q, want; uint8_t bytes[8]; memcpy(bytes, &cur, 8);
+    int32_t r32 = (int32_t)nrel; memcpy(bytes + ((uintptr_t)site - q) + 1, &r32, 4); memcpy(&want, bytes, 8);
+    bool ok = InterlockedCompareExchange64((volatile LONG64*)q, want, cur) == cur;
+    VirtualProtect((void*)q, 8, old, &old); FlushInstructionCache(GetCurrentProcess(), (void*)q, 8);
+    if (ok) g_poseSkel = (std::atomic<uint64_t>*)(stub + SKEL);
+    Log(ok ? "gun forward: in the pose pass (%s)" : "gun forward: the call changed while hooking (%s), left off", next == g_base + 0x4da5a80 ? "the game's own" : "after ViceHook's");
+    return ok;
+}
+
+static bool Readable(const void* p, size_t n) {
+    MEMORY_BASIC_INFORMATION mi; memset(&mi, 0, sizeof mi);
+    if (!p || !VirtualQuery(p, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+    return (const uint8_t*)p + n <= (const uint8_t*)mi.BaseAddress + mi.RegionSize;
+}
+// Script thread, every tick: the player's skeleton and which of its bones are the arms
+static bool PoseSkeleton(Ent ped) {
+    static uint8_t* was = nullptr; static uint8_t* wasPart = nullptr; static int wasCount = 0; static bool good = false;
+    void* ent = g_entityRef(&ped); uint8_t* skel = ent ? g_skeletonOf(ent) : nullptr;
+    if (skel && skel == was && *(uint8_t**)(skel + 0x18) == wasPart && wasPart && *(uint16_t*)(wasPart + 0x6c) == wasCount) return good;   // nearly always
+    if (!skel || !Readable(skel, 0x1e0) || *(int*)(skel + 0x14) < 1) { g_poseSkel->store(0); was = nullptr; return false; }
+    uint8_t* part = *(uint8_t**)(skel + 0x18); if (!Readable(part, 0x70)) { g_poseSkel->store(0); was = nullptr; return false; }
+    int count = *(uint16_t*)(part + 0x6c);
+    was = skel; wasPart = part; wasCount = count; good = false; g_poseSkel->store(0);
+    int n = count < PoseHold::MAX ? count : PoseHold::MAX;
+    auto index = [&](int tag) { uint64_t* r = call(N::GET_PED_BONE_INDEX, ped, tag); return r ? (int)(int64_t)*r : -1; };
+    int cl = index(B::CLAVICLE_L), cr = index(B::CLAVICLE_R), hand = index(B::HAND_R), left = index(B::HAND_L);
+    if (cl < 0 || cr < 0 || hand < 0 || left < 0 || cl >= n || cr >= n || hand >= n || left >= n) { Log("gun forward: no such bones here (%d bones, collarbones %d %d, hands %d %d)", count, cl, cr, left, hand); return false; }
+    static int16_t par[PoseHold::MAX]; static uint8_t in[PoseHold::MAX]; int kept = 0; bool order = true;
+    for (int i = 0; i < n; ++i) {
+        int p = g_parentOf(skel, i); par[i] = (int16_t)(p < n ? p : -1); if (p >= i) order = false;
+        in[i] = i == cl || i == cr || (par[i] >= 0 && par[i] < i && in[par[i]]); kept += in[i];
+    }
+    if (!order || par[cl] < 0 || par[cr] < 0 || in[par[cl]] || in[par[cr]] || !in[hand] || !in[left]) { Log("gun forward: this character's bones are arranged differently, left off (order %d, hands %d %d)", order, in[left], in[hand]); return false; }
+    { PoseGuard guard; static PoseHold fresh; g_pose = fresh; g_pose.bones = n; g_pose.base[0] = cl; g_pose.base[1] = cr; g_pose.first = cl < cr ? cl : cr; g_pose.hand = hand; memcpy(g_pose.parent, par, sizeof par); memcpy(g_pose.in, in, sizeof in); memset(g_pose.chain, 0, sizeof g_pose.chain); for (int i = hand; i >= 0 && in[i]; i = par[i]) g_pose.chain[i] = 1; }
+    g_poseIs = (uint64_t)skel;
+    Log("gun forward: %d of %d bones, collarbones %d and %d", kept, count, cl, cr);
+    return good = true;
+}
+
+static V3 PedPoint(Ent ped, int bone, V3 off) {
+    V3 o{0, 0, 0}; uint64_t v[2]; float f[4] = {off.x, off.y, off.z, 0}; memcpy(v, f, 16);
+    pNativeInit(N::GET_PED_BONE_COORDS); push(ped); push(bone); pNativePush64(v[0]); pNativePush64(v[1]);
+    if (uint64_t* r = pNativeCall()) memcpy(&o, r, 12);
+    return o;
+}
+static V3 EntityPoint(Ent e, V3 off) {
+    V3 o{0, 0, 0}; uint64_t v[2]; float f[4] = {off.x, off.y, off.z, 0}; memcpy(v, f, 16);
+    pNativeInit(N::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS); push(e); pNativePush64(v[0]); pNativePush64(v[1]);
+    if (uint64_t* r = pNativeCall()) memcpy(&o, r, 12);
+    return o;
+}
+// Asks the game for as little as possible: a bone's or a gun's place can make it wait for its animation work, so
+// those are only looked at now and then, to learn how a gun sits in the hand. The rest comes from the pose pass.
+static void ArmsTick(Ent ped, bool exists) {
+    static int hooked = 0; static int axis = 0, votes[4] = {0, 0, 0, 0}, saidHolds = 0, lines = 0, tick = 0, looks = 0, twoVotes = 0; static unsigned stateWas = 99999;
+    static uint64_t gunIs = 0; static bool two = false, twoKnown = false, known = false, out = false; static V3 inHand{1, 0, 0}; static DWORD aimedAt = 0;
+    if (hooked < 0) return;
+    bool fp = exists && S.gunForward && g_on.load() && GetTickCount() - g_fpMs.load() < 200;
+    if (!hooked) { if (!fp || !g_base) return; hooked = InstallPose(ped) ? 1 : -1; if (hooked < 0) return; }
+    auto off = [&]() { if (out) { g_poseSkel->store(0); out = false; } };                   // the pose pass goes on without us
+    if (!fp || g_inVeh.load()) { off(); return; }
+    if (!PoseSkeleton(ped)) { out = false; return; }
+    Ent gun = callE(N::GET_CURRENT_PED_WEAPON_ENTITY_INDEX, ped, 0); ++tick;
+    if (!gun.a) {                                                                        // put away: let the arms ease back first
+        gunIs = 0; bool easing = false;
+        if (out) { PoseGuard guard; g_pose.want = g_pose.aiming = false; easing = g_pose.w > 0.f; }
+        if (!easing) off();
+        return;
+    }
+    if (gun.a != gunIs) { gunIs = gun.a; two = twoKnown = known = false; looks = twoVotes = 0; }
+    bool aim = callB(N::IS_PLAYER_FREE_AIMING, 0) || callB(N::IS_AIM_CAM_ACTIVE);
+    float w, asideNow; int mode, holds; bool haveRest;
+    { PoseGuard guard; w = g_pose.w; mode = g_pose.mode; asideNow = g_pose.aside; holds = g_pose.holds; haveRest = g_pose.haveRest; }
+    DWORD ms = GetTickCount(); if (aim) aimedAt = ms;
+    // How the gun sits in the hand: ten looks in the first second or so, then one every second. Once aiming, a few more
+    // to see whether it is held with both hands.
+    const bool steady = w <= 0.f && mode == PoseHold::IDLE;
+    if (steady && (tick % (looks < 10 ? 3 : 30) == 0 || (aim && !twoKnown && tick % 2 == 0))) {
+        V3 h = PedPoint(ped, B::HAND_R, {0, 0, 0}), o = EntityPoint(gun, {0, 0, 0}); float reach = len(o - h);
+        if (reach < 1.5f) {                                                      // not on the back or the ground
+            V3 hx = norm(PedPoint(ped, B::HAND_R, {1, 0, 0}) - h), hy = norm(PedPoint(ped, B::HAND_R, {0, 1, 0}) - h), hz = cross(hx, hy);
+            V3 ax = norm(EntityPoint(gun, {1, 0, 0}) - o), ay = norm(EntityPoint(gun, {0, 1, 0}) - o), dirs[4] = {ax, ay, ax * -1.f, ay * -1.f};
+            float view = g_viewHeading.load(); V3 f{-sinf(view), cosf(view), 0};
+            // which side of a gun is its barrel: the first, so far; checked while aiming
+            for (int i = 0; i < 4; ++i) { if (aim && dot(dirs[i], f) > 0.85f) ++votes[i]; else votes[i] = 0; if (votes[i] > 5 && axis != i) { axis = i; known = twoKnown = false; twoVotes = 0; Log("gun forward: the barrel is side %d of the gun", i); } }
+            V3 dir = dirs[axis], b{dot(hx, dir), dot(hy, dir), dot(hz, dir)}; inHand = known ? norm(inHand + (b - inHand) * 0.4f) : norm(b); known = true; ++looks;
+            if (aim && !twoKnown && fabsf(wrapPi(turnOf(dir) - view)) < 12.f * D2R) {
+                // held with both hands: the left one is ahead of the right one, near the line of the barrel
+                V3 other = PedPoint(ped, B::HAND_L, {0, 0, 0}) - h; float ahead = dot(other, dir), beside = len(other - dir * ahead);
+                bool now = ahead > 0.12f && ahead < 0.75f && beside < 0.20f; twoVotes += now ? 1 : -1; two = twoVotes > 0;
+                if (twoVotes >= 4 || twoVotes <= -4) twoKnown = true;
+            }
+        } else if (!known) { off(); return; }
+    }
+    bool busy = g_move.load() != MOVE_NONE || g_ragdoll.load();
+    if (!aim && !busy && two && (mode != PoseHold::IDLE || ms - aimedAt < 700))          // only matters on the way down
+        busy = callB(N::IS_PED_RELOADING, ped) || callB(N::IS_PED_CLIMBING, ped) || callB(N::IS_PED_SWIMMING, ped);
+    bool want = two && known && !busy; float heading = callF(N::GET_ENTITY_HEADING, ped), live, heldFor; bool settled, toRest;
+    {
+        PoseGuard guard; PoseHold& g = g_pose;
+        g.want = want; g.aiming = aim; g.gun = gun.a; g.barrel = inHand; g.barrelKnown = known; g.heading = heading;
+        live = g.worstLive; heldFor = g.heldFor; settled = g.settled; toRest = g.toRest;
+    }
+    if (!out || g_poseSkel->load() != g_poseIs) { g_poseSkel->store(g_poseIs); out = true; }
+    if (holds != saidHolds && mode == PoseHold::IDLE) {
+        if (saidHolds < 60) Log("gun forward: lowered %s, handed back after %.2f s (%s): the game's own pose went %.0f degrees aside", toRest ? "to the resting pose" : "without a resting pose", heldFor, settled ? "it had arrived" : "the longest", live / D2R);
+        saidHolds = holds;
+    }
+    unsigned st = 1u | aim << 1 | want << 2 | two << 3 | mode << 4 | haveRest << 6 | known << 7;
+    if (lines < 60 && st != stateWas) { stateWas = st; ++lines; Log("gun forward: aim %d want %d two %d busy %d mode %d resting pose %d, the game's own pose %.0f aside", aim, want, two, busy, mode, haveRest, asideNow / D2R); }
+}
+
 // ---------------------------------------------------------------- in-game menu
 // Drawn with ViceHook's overlay. Every change is used at once and saved to the ini a moment later. Only the
 // menu's own keys are kept from the game, so you can walk and look around while changing things.
@@ -874,6 +1192,7 @@ static Item kItems[] = {
     {IT_FOV,     "Field of view",          "How wide you see. Below 60: the game's own", "Camera", "fov", &S.fov, 0, 60, 130, 1},
     {IT_SWITCH,  "Same view in vehicles",  "Use this field of view in vehicles too", "Camera", "vehicle_fov", 0, &S.vehicleFov, 0, 0, 0},
     {IT_SWITCH,  "Steady in and out",      "Don't spin round entering or leaving a car", "Camera", "steady_exit", 0, &S.steadyExit, 0, 0, 0},
+    {IT_SWITCH,  "Gun stays forward",      "Lower rifles without the sideways swing", "Camera", "keep_gun_forward", 0, &S.gunForward, 0, 0, 0},
     {IT_PERCENT, "Sight dot size",         "Reflex and holo dot. 100%: the game's size", "Camera", "sight_dot_size", &S.dotSize, 0, 0.1f, 1, 0.05f},
     {IT_SECTION, "Motion", 0, 0, 0, 0, 0, 0, 0, 0},
     {IT_PERCENT, "Step sway",              "Head movement from steps and breathing", "Motion", "sway", &S.sway, 0, 0, 3, 0.1f},
@@ -942,7 +1261,7 @@ static void MenuDraw(float aspect, DWORD now, bool firstPerson) {
     bool on = S.enabled;                                                   // the dot blinks while it is running
     if (!on || (now / 700) % 2 == 0) disc(X + PAD + 0.017f, Y + 0.0568f, 0.0125f, on ? RED : GREY);
     text("VICam", X + PAD + 0.040f, Y + 0.032f, 0.034f, TEXT, 0);
-    text("2.2", X + W - PAD - 0.004f, Y + 0.043f, 0.018f, DIM, 2);
+    text("2.3", X + W - PAD - 0.004f, Y + 0.043f, 0.018f, DIM, 2);
     float y = Y + HEAD;
     for (int i = 0; i < ITEMS; ++i) {
         const Item& it = kItems[i];
@@ -1042,9 +1361,11 @@ static bool MenuTick() {
     return false;
 }
 
+static double Now() { static LARGE_INTEGER fq; if (!fq.QuadPart) QueryPerformanceFrequency(&fq); LARGE_INTEGER n; QueryPerformanceCounter(&n); return (double)n.QuadPart * 1000.0 / (double)fq.QuadPart; }   // ms
 static void ScriptMain() {
+    if (HANDLE th = CreateThread(nullptr, 0, LogThread, nullptr, 0, nullptr)) { CloseHandle(th); g_logThread = true; }
     LoadSettings();
-    Log("VICam 2.2 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
+    Log("VICam 2.3 loaded. FOV %g, sight dot %g, sway %g shake %g lag %g recoil %g, smoothing %g, vignette %d", S.fov, S.dotSize, S.sway, S.shake, S.lag, S.recoil, S.smoothing, (int)S.vignette);
     static bool hooked = false;
     if (!hooked) {
         g_base = pGetGameBase ? pGetGameBase() : 0;
@@ -1055,7 +1376,9 @@ static void ScriptMain() {
     MenuStart();
     uint64_t iniTime = SettingsTime(); DWORD iniCheck = GetTickCount();
     int tick = 0; bool fpWarned = false; DWORD lastCheck = GetTickCount();
+    double costAll = 0, costArms = 0, costMost = 0; int costN = 0; DWORD costAt = GetTickCount();
     for (;;) {
+        const double t0 = Now();
         if (hooked && S.vignette) { static bool tried = false; if (!tried) { tried = true; InstallVignette(); } }   // also when turned on later
         if (MenuTick()) iniTime = SettingsTime();                    // our own save: nothing to read again
         g_on.store(S.enabled);
@@ -1070,6 +1393,7 @@ static void ScriptMain() {
         Ent ped = callE(N::PLAYER_PED_ID);
         bool exists = callB(N::DOES_ENTITY_EXIST, ped);
         SteadyExit(ped, exists);
+        { const double a = Now(); ArmsTick(ped, exists); costArms += Now() - a; }
         if (exists) {
             if (S.recoil > 0 && callB(N::IS_PED_SHOOTING, ped)) { static DWORD lastShot = 0; DWORD t = GetTickCount(); if (t - lastShot > 60) { g_shots.fetch_add(1); lastShot = t; } }
             if (tick % 3 == 0) {
@@ -1084,6 +1408,11 @@ static void ScriptMain() {
             fpWarned = true;
         }
         ++tick;
+        { const double d = Now() - t0; costAll += d; if (d > costMost) costMost = d; ++costN; }
+        if (GetTickCount() - costAt > 20000 && costN) {
+            static int said = 0; if (said++ < 30) Log("time taken: %.3f ms a frame, %.3f of it for the arms, %.2f at most (%d frames, %.1f a second)", costAll / costN, costArms / costN, costMost, costN, costN * 1000.0 / (GetTickCount() - costAt));
+            costAt = GetTickCount(); costAll = costArms = costMost = 0; costN = 0;
+        }
         pScriptWait(0);
     }
 }
@@ -1104,6 +1433,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
                   Get(vh, "nativePush64", pNativePush64) & Get(vh, "nativeCall", pNativeCall) & Get(vh, "getGameBase", pGetGameBase);
         Get(vh, "logLine", pLogLine); Get(vh, "showNotification", pShowNotification);
         Get(vh, "keyboardHandlerRegister", pKeyboardHandlerRegister); Get(vh, "drawRect", pDrawRect); Get(vh, "drawText", pDrawText);
+        Get(vh, "pedBoneRotationSet", pBoneRotationSet); Get(vh, "pedBoneRotationClear", pBoneRotationClear);
         Get(vh, "drawPoly", pDrawPoly); Get(vh, "blockGameKey", pBlockGameKey); Get(vh, "blockGameInput", pBlockGameInput);
         Get(vh, "inputOwnerPush", pInputOwnerPush); Get(vh, "inputOwnerPop", pInputOwnerPop);
         if (!ok) { Log("ViceHook is missing functions"); return TRUE; }

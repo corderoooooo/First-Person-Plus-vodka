@@ -1,2 +1,3 @@
 *.log
 /FirstPersonPlus.asi
+__pycache__/
