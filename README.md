@@ -6,8 +6,8 @@ A bodycam-style first person (formerly *First Person Plus*). It improves **VODKA
 
 - **Fixed FOV** (125° by default) at all times: no zoom when aiming, and the same FOV in vehicles.
 - **Smaller reflex and holo sight dots** while aiming: with a wide FOV the game draws them very large. Only the dot is resized; the FOV, the weapon and the sight stay as they are.
-- **Steady view when getting out of a vehicle**: you keep looking the same way instead of being spun round.
-- **In-game menu** (**F1**) to change every setting while you play.
+- **Steady view in and out of vehicles**: getting in is one smooth turn to the front, and getting out keeps you looking the same way, instead of the camera spinning round.
+- **In-game menu** (**U**) to change every setting while you play.
 - **Bodycam-style motion**: step sway, a camera with weight that trails and slightly overshoots your turns, leaning into sideways movement, dipping when you brake or accelerate, breathing, hand shake, landing jolts and recoil when shooting. It calms down while aiming and is toned down in vehicles. How soft it feels is adjustable.
 - **Lens vignette in first person**: the game's own dark aiming vignette, kept on while you are in first person. The game draws it itself, so it costs nothing and does not cause stutter.
 
@@ -40,7 +40,7 @@ Load your game and press **F7** (VODKA's first person). VICam is already on: you
 
 ### 2. Open the menu
 
-Press **F1**.
+Press **U**.
 
 <img src="assets/menu.png" alt="Preview of the VICam menu" width="300">
 
@@ -49,7 +49,7 @@ Press **F1**.
 | Up / Down | D-pad up / down | Choose a setting |
 | Left / Right (hold to go faster) | D-pad left / right | Change it |
 | Enter | A / Cross | Switch on or off |
-| Backspace or F1 | B / Circle | Close the menu |
+| Backspace or U | B / Circle | Close the menu |
 
 The menu opens with the keyboard; the controller works once it is open. You can still walk, look around and shoot, so you see each change as you make it. Changes save by themselves.
 
@@ -88,7 +88,7 @@ Aim with a reflex or holo sight and change **Sight dot size** until the dot is c
 
 | Problem | What to do |
 |---|---|
-| F1 does nothing | Check that `FirstPersonPlus.asi` is in the same `mods` folder as `ViceHook.dll`, then restart the game. If another program uses F1, change `menu_key` in the ini, for example to `F8` or `Ctrl+K` |
+| U does nothing | Check that `FirstPersonPlus.asi` is in the same `mods` folder as `ViceHook.dll`, then restart the game. If another mod uses U, change `menu_key` in the ini, for example to `F8` or `Ctrl+K` |
 | The menu opens but nothing changes | Press **F7** to go into first person, and check that **Mod** is on |
 | The vignette doesn't show | Turn on VODKA's **Aim & Speed Vignette** (F10 → Picture) |
 | The arrow keys also move another mod's menu | Close the other menu first |
@@ -101,10 +101,10 @@ The menu changes all of these except `menu_key`. You can also edit the file by h
 | Option | What it does |
 |---|---|
 | `enabled` | `1` = mod on, `0` = off. The menu changes it and the mod remembers it |
-| `menu_key` | Opens the menu (default `F1`, `none` = no menu) |
+| `menu_key` | Opens the menu (default `U`, `none` = no menu) |
 | `fov` | First-person FOV (horizontal degrees at 16:9). `0` = keep VODKA's FOV and the game's zoom |
 | `vehicle_fov` | `1` = the same fixed FOV in vehicles, `0` = leave vehicles alone |
-| `steady_exit` | `1` = keep looking the same way while getting out of a vehicle, `0` = the game's own behaviour |
+| `steady_exit` | `1` = steady view while getting in and out of vehicles, `0` = the game's own behaviour |
 | `sight_dot_size` | Size of the reflex / holo dot while aiming: `1` = the game's own size, `0.4` = 40% of it (0.1 to 1, default 0.4) |
 | `sway` | Step sway and breathing |
 | `shake` | Hand shake |
@@ -123,8 +123,8 @@ The mod writes what it sees to `FirstPersonPlus.log` next to it.
 
 ### 2.1
 - The project is now called **VICam**.
-- In-game menu to change every setting live (`F1`). The **J** key no longer turns the mod on and off.
-- The view no longer spins round when you get out of a vehicle (`steady_exit`).
+- In-game menu to change every setting live (`U`). The **J** key no longer turns the mod on and off.
+- The view no longer spins round when you get in or out of a vehicle (`steady_exit`).
 - Default FOV raised from 120° to 125°.
 - The motion no longer resets when the game moves the camera to another map sector.
 
