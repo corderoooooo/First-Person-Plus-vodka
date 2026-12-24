@@ -7,8 +7,8 @@
 //   - reflex / holo sight dot size while aiming: the game draws the dot in a pass of its own, and only
 //     that pass is drawn smaller, around the aim point (setting "sight_dot_size")
 //   - adjustable smoothing of the motion (setting "smoothing")
-//   - the view stays put while getting out of a vehicle (setting "steady_exit")
-//   - in-game menu for every setting, live (setting "menu_key", F1 by default)
+//   - the view stays steady while getting in and out of a vehicle (setting "steady_exit")
+//   - in-game menu for every setting, live (setting "menu_key", P by default)
 //   - bodycam-style motion (steps, turn inertia, breathing, hand shake, landings, recoil)
 //
 // Offsets and checks come from VODKA 0.7.0, apps/larp/src/first_person_fov.rs (GPL-3.0-or-later).
@@ -91,6 +91,7 @@ static void pushAll() {}
 template <class T, class... R> static void pushAll(T a, R... r) { push(a); pushAll(r...); }
 template <class... A> static uint64_t* call(uint64_t id, A... a) { pNativeInit(id); pushAll(a...); return pNativeCall(); }
 template <class... A> static bool callB(uint64_t id, A... a) { uint64_t* r = call(id, a...); return r && (*r & 0xFF); }
+template <class... A> static float callF(uint64_t id, A... a) { uint64_t* r = call(id, a...); float f = 0; if (r) memcpy(&f, r, 4); return f; }
 template <class... A> static Ent  callE(uint64_t id, A... a) { uint64_t* r = call(id, a...); Ent e; if (r) { e.a = r[0]; e.b = r[1]; } return e; }
 
 namespace N {
@@ -102,13 +103,18 @@ const uint64_t IS_AIM_CAM_ACTIVE      = 0x46F61F889670BA90;
 const uint64_t IS_PED_IN_ANY_VEHICLE  = 0xE2DA35F466854298;
 const uint64_t IS_PED_RAGDOLL         = 0xA7E3A4AAB81B1688;
 const uint64_t IS_PED_SITTING_IN_ANY_VEHICLE = 0x124601077D955A79;   // in a vehicle and not getting in or out
+const uint64_t GET_VEHICLE_PED_IS_ENTERING = 0x27C85A0306D96E51;     // (ped, false): also while still walking to the door
+const uint64_t GET_VEHICLE_PED_IS_USING = 0xE5D157829F6B52FE;        // (ped, false)
+const uint64_t GET_ENTITY_COORDS = 0x6C660BB25792A0F9;               // (entity, false) -> x, y, z floats
+const uint64_t GET_ENTITY_SPEED = 0x5ACC207E04945AEF;
+const uint64_t GET_ENTITY_HEADING = 0x91D0AAF83DCF226A;              // radians, 0 to 2 pi, counter-clockwise like our own
 const uint64_t CAM_SET_GAMEPLAY_WORLD_HEADING = 0x224E1DBA852E7778;  // (radians, 0 = at once, false)
 }
 
 // ---------------------------------------------------------------- settings
 struct Settings {
     bool  enabled = true;        // the menu's Mod switch
-    int   menuKey = VK_F1, menuMods = 0;   // 1 Shift, 2 Ctrl, 4 Alt held with it
+    int   menuKey = 'P', menuMods = 0;   // 1 Shift, 2 Ctrl, 4 Alt held with it
     float fov = 125.f;           // horizontal at 16:9 (like VODKA's setting); 0 = leave the FOV alone
     float sway = 1.f, shake = 1.f, lag = 1.f, recoil = 1.f;
     float smoothing = 1.5f;      // 1 = light, higher = softer (filters slower, less jitter)
@@ -124,14 +130,14 @@ static const char* kDefaultIni =
 "; The mod on or off: 1 = on, 0 = off (the menu changes it)\r\n"
 "enabled=1\r\n"
 "; Key that opens the in-game menu: a key, or Shift+, Ctrl+ or Alt+ a key (none = no menu)\r\n"
-"menu_key=F1\r\n"
+"menu_key=P\r\n"
 "\r\n[Camera]\r\n"
 "; First-person FOV, horizontal degrees at 16:9 (like VODKA's setting). It never zooms, aiming or in vehicles.\r\n"
 "; 0 = leave the FOV alone (keeps VODKA's FOV and the game's zoom)\r\n"
 "fov=125\r\n"
 "; The FOV stays the same at all times. Also in vehicles: 1 = yes, 0 = leave vehicles alone\r\n"
 "vehicle_fov=1\r\n"
-"; Keep looking the same way while getting out of a vehicle, instead of spinning round: 1 = yes, 0 = no\r\n"
+"; Steady view while getting in and out of a vehicle, instead of spinning round: 1 = yes, 0 = no\r\n"
 "steady_exit=1\r\n"
 "; Size of the reflex / holo sight dot while aiming: 1 = the game's own size, 0.4 = 40% of it (0.1 to 1)\r\n"
 "sight_dot_size=0.4\r\n"
@@ -154,10 +160,10 @@ static int ParseKey(const char* k) {
     if ((k[0] == 'F' || k[0] == 'f') && k[1] >= '1' && k[1] <= '9') { int n = atoi(k + 1); if (n >= 1 && n <= 24) return VK_F1 + n - 1; }
     if (!k[1]) { char c = k[0]; if (c >= 'a' && c <= 'z') c -= 32; if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return c; }
     if (!_stricmp(k, "none")) return 0;
-    return VK_F1;
+    return 'P';
 }
 
-// "F1", "Ctrl+K", "Shift+F8"
+// "P", "Ctrl+K", "Shift+F8"
 static void ParseCombo(const char* k, int& key, int& mods) {
     mods = 0;
     for (;;) {
@@ -179,7 +185,7 @@ static void LoadSettings() {
         char d[32]; snprintf(d, sizeof d, "%g", def); GetPrivateProfileStringA(sec, key, d, b, sizeof b, ini);
         float v = (float)atof(b); return v >= lo ? (v <= hi ? v : hi) : lo; };
     n.enabled = flt("General", "enabled", 1.f, 0.f, 1.f) != 0.f;
-    GetPrivateProfileStringA("General", "menu_key", "F1", b, sizeof b, ini); ParseCombo(b, n.menuKey, n.menuMods);
+    GetPrivateProfileStringA("General", "menu_key", "P", b, sizeof b, ini); ParseCombo(b, n.menuKey, n.menuMods);
     n.fov = flt("Camera", "fov", 125.f, 0.f, 130.f);
     if (n.fov != 0.f && n.fov < 60.f) n.fov = 60.f;
     n.vehicleFov = flt("Camera", "vehicle_fov", 1.f, 0.f, 1.f) != 0.f;
@@ -305,6 +311,7 @@ static void Rotate(float* f, float pitch, float yaw, float roll) {
     f[0] = R.x; f[1] = R.y; f[2] = R.z; f[4] = F.x; f[5] = F.y; f[6] = F.z; f[8] = U.x; f[9] = U.y; f[10] = U.z;
 }
 
+static float g_calm = 0;                                          // camera thread: 1 while getting in or out, less motion then
 static bool g_motionReset = false;                               // camera thread: start the motion afresh
 static void ApplyMotion(float* f, float dt) {
     V3 F{f[4], f[5], f[6]}, P{f[12], f[13], f[14]};
@@ -396,6 +403,7 @@ static void ApplyMotion(float* f, float dt) {
     float yaw   = (stepYaw + shY + lagYaw + kYaw.x) * D2R;
     float roll  = (stepRoll + brR + shR + turnRoll + strafeRoll + kRoll.x) * D2R;
     if (inVeh) { pitch *= 0.4f; yaw *= 0.4f; roll *= 0.4f; }
+    { float k = 1.f - 0.7f * g_calm; pitch *= k; yaw *= k; roll *= k; }
     // final filter: removes frame-to-frame jumps without slowing the motion
     static float oP = 0, oY = 0, oR = 0;
     { float fr = 9.f / S.smoothing; oP = approach(oP, pitch, fr, dt); oY = approach(oY, yaw, fr, dt); oR = approach(oR, roll, fr, dt); }
@@ -550,11 +558,12 @@ static bool InstallVignette() {
     return true;
 }
 
-// ---------------------------------------------------------------- steady view while getting out of a vehicle
-// Getting out, the game swings its first-person camera round (up to half a turn in half a second). While the
-// player gets out we keep showing the direction they were looking in, and the script thread asks the game to
-// turn its own camera there too, so both agree when we let go. Whatever is still left between them is then
-// eased out along the shorter side instead of jumping.
+// ---------------------------------------------------------------- steady view while getting in and out of a vehicle
+// The game's first-person camera follows the character's body then: getting out it swings round by up to half a
+// turn, getting in it turns to the door and back again. Instead, getting out keeps looking the same way, and
+// getting in makes one smooth turn to the front of the vehicle. The script thread asks the game to turn its own
+// camera there too, so both agree when we let go. Whatever is still left between them is then eased out along the
+// shorter side instead of jumping.
 //[exit-core
 static float WrapPi(float a) { a = fmodf(a, 2.f * PI); return a > PI ? a - 2.f * PI : (a < -PI ? a + 2.f * PI : a); }
 static float Heading(const float* f) { return atan2f(-f[4], f[5]); }
@@ -562,32 +571,51 @@ static void TurnWorld(float* f, float a) {                       // around the w
     float c = cosf(a), s = sinf(a);
     for (int r = 0; r < 12; r += 4) { float x = f[r], y = f[r + 1]; f[r] = x * c - y * s; f[r + 1] = x * s + y * c; }
 }
+enum Move { MOVE_NONE = 0, MOVE_OUT, MOVE_IN };
 struct ExitHold {
-    bool have = false, holding = false; float heading = 0, off = 0, from = 0, t = 0, T = 0, worst = 0;
-    // game: this frame's heading; returns how far to turn the picture. dt = 0 for a repeated frame.
-    float step(float game, bool leaving, float dt) {
-        if (leaving && have) {
-            if (!holding) { holding = true; heading = WrapPi(heading); worst = 0; }
-            off = WrapPi(heading - game); if (fabsf(off) > worst) worst = fabsf(off);
-            from = off; t = 0; T = clampf(fabsf(off) / (150.f * D2R), 0.2f, 1.2f);
-            return off;
+    bool have = false; int mode = MOVE_NONE; float heading = 0, turn = 0, off = 0, from = 0, t = 0, T = 0, worst = 0;
+    float vehWas = 0, pitch = 0, offP = 0, fromP = 0, calm = 0;
+    // GAME, GAMEP: this frame's heading and pitch. VEH: which way the vehicle points. dt = 0 for a repeated frame.
+    // Afterwards OFF and OFFP say how far to turn the picture.
+    void step(float game, float gameP, int move, float veh, float dt) {
+        calm += ((move && have ? 1.f : 0.f) - calm) * (1.f - expf(-6.f * dt));
+        if (move && have) {
+            if (mode != move) { if (!mode) worst = 0; mode = move; heading = WrapPi(heading); turn = 0; vehWas = veh; }
+            heading = WrapPi(heading + WrapPi(veh - vehWas)); vehWas = veh;       // the view turns with the vehicle
+            float goalP = gameP;
+            if (move == MOVE_IN) {                                                // one smooth turn to the front
+                const float w = 2.f / 0.42f, x = w * dt, e = 1.f / (1.f + x + 0.48f * x * x + 0.235f * x * x * x);
+                float d = clampf(WrapPi(heading - veh), -2.6f * 0.42f, 2.6f * 0.42f), aim = heading - d, k = (turn + w * d) * dt;
+                turn = (turn - w * k) * e; heading = WrapPi(aim + (d + k) * e);
+                goalP = gameP * 0.4f;                                             // look down at the door less
+            }
+            pitch += (goalP - pitch) * (1.f - expf(-6.f * dt));
+            off = WrapPi(heading - game); offP = pitch - gameP;
+            if (fabsf(off) > worst) worst = fabsf(off);
+            from = off; fromP = offP; t = 0; T = clampf(fabsf(off) / (150.f * D2R), 0.35f, 1.2f);
+            return;
         }
-        if (holding) { holding = false; }
-        if (from != 0.f) {
+        mode = MOVE_NONE;
+        if (T > 0.f) {
             t += dt; float u = t >= T ? 1.f : t / T; u = u * u * (3.f - 2.f * u);
-            off = from * (1.f - u); if (t >= T) { off = from = 0; }
+            off = from * (1.f - u); offP = fromP * (1.f - u); if (t >= T) off = offP = T = 0;
         }
-        heading = game + off; have = true;                       // where the picture looks now: held if they get out next
-        return off;
+        heading = game + off; pitch = gameP + offP; have = true;                  // where the picture looks now
     }
     void reset() { *this = ExitHold(); }
 };
+static void PitchBy(float* f, float a) {                         // up and down, around the picture's own right side
+    V3 R{f[0], f[1], f[2]}, F = rot(V3{f[4], f[5], f[6]}, R, a), U = rot(V3{f[8], f[9], f[10]}, R, a);
+    f[4] = F.x; f[5] = F.y; f[6] = F.z; f[8] = U.x; f[9] = U.y; f[10] = U.z;
+}
 //]exit-core
 static ExitHold g_exit;                                          // camera thread only
-static std::atomic<bool>  g_leaving{false};                      // script: the player is getting out
-static std::atomic<bool>  g_exitActive{false};                   // camera: the view is being held
+static std::atomic<int>   g_move{MOVE_NONE};                     // script: the player is getting in or out
+static std::atomic<float> g_vehHeading{0};                       // script: which way that vehicle points
+static std::atomic<bool>  g_exitActive{false};                   // camera: the view is being steadied
 static std::atomic<float> g_exitHeading{0}, g_exitOff{0}, g_exitWorst{0};
-static std::atomic<DWORD> g_exitFrame{0};                        // when the camera last held a frame
+static std::atomic<int>   g_blended{0};                          // camera: frames kept through a camera blend
+static std::atomic<DWORD> g_exitFrame{0};                        // when the camera last steadied a frame
 
 // Called on the camera thread, just before the frame is handed to the renderer (and before VODKA's hook)
 extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al entrar*/) {
@@ -600,6 +628,12 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
     float* lens = (float*)((uintptr_t)frame + T::FOV);
     // In a vehicle the camera set-up is not the single on-foot one; first person there is the view mode
     bool veh = false;
+    static DWORD lastFp = 0; DWORD msNow = GetTickCount();
+    bool moving = g_move.load(std::memory_order_relaxed) != MOVE_NONE || g_exit.T > 0.f;
+    if (!fp && on && moving && msNow - lastFp < 1000) {          // the game blends two cameras getting in or out: stay with it
+        uintptr_t gameplay = rd<uintptr_t>(b + T::GAMEPLAY);
+        if (ViewMode() == 2 && gameplay && rd<uintptr_t>(b + T::DIRECTOR) == gameplay) { native = *lens; fp = true; g_blended.fetch_add(1); }
+    }
     if (!fp && on && S.vehicleFov && g_inVeh.load(std::memory_order_relaxed)) {
         static DWORD lastLog = 0;
         uint32_t mode = ViewMode();
@@ -608,7 +642,7 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
         if (mode == 2 && ours) { veh = true; native = *lens; fp = true; }
         if (GetTickCount() - lastLog > 15000) { lastLog = GetTickCount(); LogCameraSetup(veh ? "vehicle first person: fixed FOV on" : "in a vehicle, not first person"); }
     }
-    if (fp) g_fpMs.store(GetTickCount(), std::memory_order_relaxed);
+    if (fp) { lastFp = msNow; g_fpMs.store(msNow, std::memory_order_relaxed); }
     if (g_vigOurs) *g_vigOurs = (fp && on && S.vignette) ? 1 : *g_vigGame;   // first person: the game's vignette stays on
     if (!on || !fp) return;
 
@@ -659,10 +693,12 @@ extern "C" void OnPublish(float* frameLens /*rcx*/, uint64_t* entrySp /*rsp al e
             static DWORD lastMs = 0; DWORD ms = GetTickCount();
             if (ms - lastMs > 500) { g_exit.reset(); g_motionReset = true; }      // first person just came back
             lastMs = ms;
-            float off = g_exit.step(Heading(frame), g_leaving.load() && S.steadyExit, repeat ? 0.f : dt);
-            g_exitHeading.store(g_exit.heading); g_exitOff.store(off); g_exitWorst.store(g_exit.worst);
-            g_exitActive.store(g_exit.holding); if (g_exit.holding) g_exitFrame.store(ms);
-            if (off != 0.f) TurnWorld(frame, off);
+            g_exit.step(Heading(frame), asinf(clampf(frame[6], -1.f, 1.f)), S.steadyExit ? g_move.load() : MOVE_NONE, g_vehHeading.load(), repeat ? 0.f : dt);
+            g_exitHeading.store(g_exit.heading); g_exitOff.store(g_exit.off); g_exitWorst.store(g_exit.worst);
+            g_exitActive.store(g_exit.mode != MOVE_NONE); if (g_exit.mode) g_exitFrame.store(ms);
+            if (g_exit.off != 0.f) TurnWorld(frame, g_exit.off);
+            if (g_exit.offP != 0.f) PitchBy(frame, g_exit.offP);
+            g_calm = g_exit.calm;
         }
         V3 aim = norm(V3{frame[4], frame[5], frame[6]});            // where the game aims, before our motion
         if (repeat) Rotate(frame, g_lastPitch, g_lastYaw, g_lastRoll); else ApplyMotion(frame, dt);
@@ -737,40 +773,74 @@ static bool InstallHook() {
 }
 
 // ---------------------------------------------------------------- script thread
-// Getting out = attached to a vehicle but no longer just sitting in it, after having sat in it. Runs every tick.
+// Runs every tick. Getting out = in a vehicle but no longer just sitting, after having sat in it. Getting in = the
+// game says so and the player is at the door, or in the vehicle without having sat down yet.
 //[leave-core
-struct LeaveState {
-    bool seated = false, leaving = false; DWORD seatedAt = 0, start = 0, lastIn = 0;
-    bool step(bool inVeh, bool sitting, bool stop, DWORD now) {
-        if (stop) { seated = leaving = false; return false; }
-        if (sitting) { if (!seated) seatedAt = now; seated = true; leaving = false; return false; }
-        if (seated && !leaving) {
-            seated = false;
-            if (inVeh && now - seatedAt > 300) { leaving = true; start = lastIn = now; }
+struct MoveState {
+    bool seated = false; int move = MOVE_NONE; DWORD seatedAt = 0, start = 0, lastIn = 0, wantSince = 0, sitSince = 0;
+    // IN: attached to a vehicle. SITTING: just sitting in it. WANTS: on the way into one. ATDOOR: that one is close. SLOW: hardly moving
+    int step(bool in, bool sitting, bool wants, bool atDoor, bool slow, bool stop, DWORD now) {
+        if (stop) { *this = MoveState(); return MOVE_NONE; }
+        if (sitting) {
+            if (!seated) seatedAt = now;
+            seated = true; wantSince = 0;
+            if (move == MOVE_IN) { if (!sitSince) sitSince = now; if (now - sitSince < 250 && now - start < 8000) return move; }
+            move = MOVE_NONE; sitSince = 0;
+            return move;
         }
-        if (leaving) {
-            if (inVeh) lastIn = now;
-            if (now - lastIn > 350 || now - start > 5000) leaving = false;      // out and settled, or stuck
+        sitSince = 0;
+        if (wants && !in) { if (!wantSince) wantSince = now; } else if (!in) wantSince = 0;
+        if (seated) { seated = false; if (in && now - seatedAt > 300) { move = MOVE_OUT; start = lastIn = now; } }
+        else if (move == MOVE_NONE && !gaveUp(now)) {
+            bool door = wants && (atDoor || (slow && now - wantSince > 500));
+            if (in || door) { move = MOVE_IN; start = lastIn = now; }
         }
-        return leaving;
+        if (move) {
+            if (in || (move == MOVE_IN && wants)) lastIn = now;
+            if (now - lastIn > 350) move = MOVE_NONE;                             // out and settled, or changed their mind
+            else if (now - start > (move == MOVE_IN ? 8000u : 5000u)) { stuck = now; move = MOVE_NONE; }
+        }
+        if (stuck) { if (in || wants) stuck = now; }                              // no second try until this one is over
+        return move;
     }
+    DWORD stuck = 0;
+    bool gaveUp(DWORD now) { if (stuck && now - stuck > 400) stuck = 0; return stuck != 0; }
 };
 //]leave-core
 static void SteadyExit(Ent ped, bool exists) {
-    static LeaveState st; static bool was = false; static int asked = 0;
+    static MoveState st; static int was = MOVE_NONE, asked = 0; static DWORD began = 0;
     bool stop = !exists || !S.steadyExit || !g_on.load() || callB(N::IS_PED_RAGDOLL, ped);
     bool in = !stop && callB(N::IS_PED_IN_ANY_VEHICLE, ped, false, false, false);
     bool sit = in && callB(N::IS_PED_SITTING_IN_ANY_VEHICLE, ped);
-    bool now = st.step(in, sit, stop, GetTickCount());
-    if (now && !was) asked = 0;
-    g_leaving.store(now);
-    // only while the picture really is in first person and held, and only if the game's camera looks elsewhere
+    Ent veh; bool wants = false, atDoor = false, slow = false;
+    if (!stop && !sit) {
+        veh = callE(in ? N::GET_VEHICLE_PED_IS_USING : N::GET_VEHICLE_PED_IS_ENTERING, ped, false);
+        if (!veh.a || !callB(N::DOES_ENTITY_EXIST, veh)) veh = Ent();
+        wants = veh.a && !in;
+        if (wants) {
+            float a[3] = {0, 0, 0}, b[3] = {0, 0, 0};
+            if (uint64_t* r = call(N::GET_ENTITY_COORDS, ped, false)) memcpy(a, r, 12);
+            if (uint64_t* r = call(N::GET_ENTITY_COORDS, veh, false)) memcpy(b, r, 12);
+            float d = sqrtf((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
+            atDoor = d < 2.4f; slow = d < 8.f && callF(N::GET_ENTITY_SPEED, ped) < 1.f;
+        }
+    }
+    int now = st.step(in, sit, wants, atDoor, slow, stop, GetTickCount());
+    if (now) {
+        if (sit) veh = callE(N::GET_VEHICLE_PED_IS_USING, ped, false);
+        if (veh.a && (in || wants)) g_vehHeading.store(callF(N::GET_ENTITY_HEADING, veh));
+        else if (now == MOVE_IN && !was) now = MOVE_NONE;                         // nothing to look at yet
+    }
+    if (now && !was) { asked = 0; began = GetTickCount(); g_blended.store(0); }
+    g_move.store(now);
+    // only while the picture really is in first person and steadied, and only if the game's camera looks elsewhere
     if (now && g_exitActive.load() && GetTickCount() - g_exitFrame.load() < 100 && fabsf(g_exitOff.load()) > 1.5f * D2R) {
         call(N::CAM_SET_GAMEPLAY_WORLD_HEADING, g_exitHeading.load(), 0.f, false); ++asked;
     }
     if (was && !now && g_exitActive.load())
-        Log("got out of a vehicle: view held, the game's camera turned up to %.0f degrees away, %.0f left at the end (asked it back %d times)",
-            g_exitWorst.load() / D2R, fabsf(g_exitOff.load()) / D2R, asked);
+        Log("%s a vehicle: %.1f s, the game's camera turned up to %.0f degrees away, %.0f left at the end (asked it back %d times, %d blended frames%s)",
+            was == MOVE_IN ? "got in" : "got out of", (GetTickCount() - began) / 1000.f, g_exitWorst.load() / D2R, fabsf(g_exitOff.load()) / D2R, asked, g_blended.load(),
+            was == MOVE_OUT && sit ? ", still in it" : "");
     was = now;
 }
 static bool GameFocused() { HWND w = GetForegroundWindow(); DWORD pid = 0; if (w) GetWindowThreadProcessId(w, &pid); return pid == GetCurrentProcessId(); }
@@ -786,7 +856,7 @@ static Item kItems[] = {
     {IT_SECTION, "Camera", 0, 0, 0, 0, 0, 0, 0, 0},
     {IT_FOV,     "Field of view",          "How wide you see. Below 60: the game's own", "Camera", "fov", &S.fov, 0, 60, 130, 1},
     {IT_SWITCH,  "Same view in vehicles",  "Use this field of view in vehicles too", "Camera", "vehicle_fov", 0, &S.vehicleFov, 0, 0, 0},
-    {IT_SWITCH,  "Steady vehicle exit",    "Don't spin round while getting out", "Camera", "steady_exit", 0, &S.steadyExit, 0, 0, 0},
+    {IT_SWITCH,  "Steady in and out",      "Don't spin round entering or leaving a car", "Camera", "steady_exit", 0, &S.steadyExit, 0, 0, 0},
     {IT_PERCENT, "Sight dot size",         "Reflex and holo dot. 100%: the game's size", "Camera", "sight_dot_size", &S.dotSize, 0, 0.1f, 1, 0.05f},
     {IT_SECTION, "Motion", 0, 0, 0, 0, 0, 0, 0, 0},
     {IT_PERCENT, "Step sway",              "Head movement from steps and breathing", "Motion", "sway", &S.sway, 0, 0, 3, 0.1f},
